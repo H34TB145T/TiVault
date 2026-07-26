@@ -6,7 +6,7 @@ on:
       tag:
         description: Existing release tag to build
         required: true
-        default: v0.1.1-alpha
+        default: v0.1.2-alpha
   push:
     tags: ["v*"]
 
