@@ -74,6 +74,15 @@ pub struct MasterKeyStore {
 }
 
 impl MasterKeyStore {
+    // An imported key is used in memory only; callers protect it with the local
+    // master key before persisting it. Never replace an existing device key.
+    pub(crate) fn from_recovery(candidate: &str) -> AppResult<Self> {
+        Ok(Self {
+            path: PathBuf::new(),
+            key: decode_key(candidate.trim())?,
+            keychain_backed: false,
+        })
+    }
     #[cfg(test)]
     pub fn load_or_create_for_test(data_dir: impl AsRef<Path>) -> AppResult<Self> {
         let path = data_dir.as_ref().join("vault.test.key");
@@ -251,6 +260,12 @@ impl MasterKeyStore {
         XChaCha20Poly1305::new((&self.key).into())
             .decrypt(XNonce::from_slice(&nonce), sealed.as_ref())
             .map_err(|_| AppError::Crypto("The recovery key cannot open private metadata".into()))
+    }
+}
+
+impl Drop for MasterKeyStore {
+    fn drop(&mut self) {
+        self.key.zeroize();
     }
 }
 

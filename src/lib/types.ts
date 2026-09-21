@@ -162,6 +162,20 @@ export interface UploadOptions {
   duplicatePolicy: "skip" | "keep";
 }
 
+export interface StorageReport {
+  cloudBytes: number; recycleBinBytes: number; previewBytes: number; temporaryBytes: number;
+  stagingBytes: number; applicationBytes: number; diskFreeBytes: number; diskTotalBytes: number;
+  reservedUploadBytes: number; cacheLimitBytes: number;
+}
+export interface UploadPreflight {
+  fileCount: number; totalBytes: number; temporaryBytes: number; reservedBytes: number;
+  safetyReserveBytes: number; availableBytes: number; requiredBytes: number; canUpload: boolean;
+}
+export interface SyncStatus {
+  accountId: string; running: boolean; initialScanComplete: boolean; scannedMessages: number;
+  pending: number; lastSyncedAt?: string; message: string;
+}
+
 export interface LoginRequest {
   accountId?: string;
   name: string;

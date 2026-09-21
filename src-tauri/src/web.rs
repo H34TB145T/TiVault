@@ -47,10 +47,19 @@ pub async fn serve(core: Arc<Core>, static_root: PathBuf) {
         .route("/api/lock/disable", post(disable_app_lock))
         .route("/api/lock/now", post(lock_app))
         .route("/api/dashboard", get(dashboard))
+        .route("/api/storage", get(storage_report))
+        .route("/api/uploads/preflight", post(upload_preflight))
+        .route("/api/sync", get(sync_status))
+        .route("/api/sync/{id}", post(sync_account))
+        .route(
+            "/api/sync/{id}/key",
+            get(export_sync_key).post(link_sync_key),
+        )
         .route("/api/accounts/{id}/avatar", get(account_avatar))
         .route("/api/accounts/{id}/disconnect", post(disconnect_account))
         .route("/api/accounts/{id}/remove", post(remove_account))
         .route("/api/stage", post(stage_files))
+        .route("/api/stage/cleanup", post(cleanup_staged_files))
         .route("/api/uploads", post(queue_uploads))
         .route("/api/transfers/history/delete", post(dismiss_transfers))
         .route("/api/transfers/history/clear", post(clear_transfer_history))
@@ -197,11 +206,62 @@ async fn dashboard(State(core): State<Arc<Core>>) -> WebResult<crate::models::Da
         .map_err(web_error)
 }
 
+async fn storage_report(State(core): State<Arc<Core>>) -> WebResult<crate::storage::StorageReport> {
+    core.storage_report().map(Json).map_err(web_error)
+}
+async fn upload_preflight(
+    State(core): State<Arc<Core>>,
+    Json(options): Json<UploadOptions>,
+) -> WebResult<crate::storage::UploadPreflight> {
+    core.upload_preflight(&options).map(Json).map_err(web_error)
+}
+async fn sync_status(State(core): State<Arc<Core>>) -> WebResult<Vec<crate::sync::SyncStatus>> {
+    core.sync_statuses().map(Json).map_err(web_error)
+}
+async fn sync_account(
+    State(core): State<Arc<Core>>,
+    RoutePath(id): RoutePath<String>,
+) -> WebResult<crate::sync::SyncStatus> {
+    core.sync_account(&id).await.map(Json).map_err(web_error)
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SyncKeyRequest {
+    recovery_key: String,
+}
+async fn link_sync_key(
+    State(core): State<Arc<Core>>,
+    RoutePath(id): RoutePath<String>,
+    Json(request): Json<SyncKeyRequest>,
+) -> WebResult<()> {
+    core.link_sync_key(&id, request.recovery_key)
+        .await
+        .map(Json)
+        .map_err(web_error)
+}
+async fn export_sync_key(
+    State(core): State<Arc<Core>>,
+    RoutePath(id): RoutePath<String>,
+) -> WebResult<Value> {
+    core.export_account_sync_key(&id)
+        .map(|key| Json(json!({ "key": key })))
+        .map_err(web_error)
+}
+
 async fn account_avatar(
     State(core): State<Arc<Core>>,
     RoutePath(id): RoutePath<String>,
 ) -> WebResult<Option<String>> {
     core.account_avatar(&id).await.map(Json).map_err(web_error)
+}
+
+struct StagingCleanup(Vec<PathBuf>);
+impl Drop for StagingCleanup {
+    fn drop(&mut self) {
+        for path in &self.0 {
+            let _ = std::fs::remove_file(path);
+        }
+    }
 }
 
 async fn stage_files(
@@ -213,6 +273,7 @@ async fn stage_files(
         .await
         .map_err(|e| web_error(e.into()))?;
     let mut paths = Vec::new();
+    let mut cleanup = StagingCleanup(Vec::new());
     while let Some(mut field) = multipart
         .next_field()
         .await
@@ -224,6 +285,7 @@ async fn stage_files(
             .and_then(|x| x.to_str())
             .unwrap_or("upload.bin");
         let destination = unique_staging_path(&directory, safe);
+        cleanup.0.push(destination.clone());
         let mut output = tokio::fs::File::create(&destination)
             .await
             .map_err(|e| web_error(e.into()))?;
@@ -232,6 +294,15 @@ async fn stage_files(
             .await
             .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?
         {
+            let free = fs2::available_space(&directory).map_err(|e| web_error(e.into()))?;
+            let reserved: u64 = core.upload_reservations.lock().unwrap().values().sum();
+            if free
+                < (bytes.len() as u64)
+                    .saturating_add(reserved)
+                    .saturating_add(crate::storage::UPLOAD_DISK_RESERVE)
+            {
+                return Err((StatusCode::INSUFFICIENT_STORAGE, "Not enough space to stage this upload. Partial staged files have been removed.".into()));
+            }
             output
                 .write_all(&bytes)
                 .await
@@ -240,7 +311,16 @@ async fn stage_files(
         output.flush().await.map_err(|e| web_error(e.into()))?;
         paths.push(destination.to_string_lossy().to_string());
     }
+    cleanup.0.clear();
     Ok(Json(paths))
+}
+async fn cleanup_staged_files(
+    State(core): State<Arc<Core>>,
+    Json(paths): Json<Vec<String>>,
+) -> WebResult<usize> {
+    core.discard_staged_paths(&paths)
+        .map(Json)
+        .map_err(web_error)
 }
 
 async fn queue_uploads(

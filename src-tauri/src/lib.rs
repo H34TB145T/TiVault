@@ -5,6 +5,8 @@ mod core;
 mod error;
 mod models;
 mod security;
+mod storage;
+mod sync;
 mod telegram;
 mod web;
 
@@ -35,6 +37,7 @@ pub fn run() {
             tauri::async_runtime::spawn(core.clone().lock_timeout_loop());
             tauri::async_runtime::spawn(core.clone().trash_cleanup_loop());
             tauri::async_runtime::spawn(core.clone().health_check_loop());
+            tauri::async_runtime::spawn(core.clone().sync_loop());
             let resource_web = app.path().resource_dir()?.join("web-dist");
             let development_web =
                 std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("web-dist");
@@ -54,6 +57,13 @@ pub fn run() {
             commands::disable_app_lock,
             commands::lock_app,
             commands::get_dashboard,
+            commands::get_storage_report,
+            commands::upload_preflight,
+            commands::discard_staged_paths,
+            commands::get_sync_status,
+            commands::sync_account,
+            commands::link_sync_key,
+            commands::export_account_sync_key,
             commands::get_account_avatar,
             commands::queue_uploads,
             commands::clear_preview_cache,

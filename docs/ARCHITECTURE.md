@@ -50,6 +50,24 @@ The SQLite database uses WAL mode and stores:
 
 Active transfers are changed to paused during startup so a crash never silently reports success.
 
+## Cross-device catalogue sync
+
+The core scans up to ten Saved Messages history pages per pass and persists its cursor plus pending message IDs atomically. Passes resume about every 30 seconds while unlocked, with a 90-second deadline and bounded 2 MiB metadata downloads. Seen IDs prevent repeated imports; failed pending documents rotate so unreadable metadata cannot starve older items. A scan continues outside the Settings/Storage view.
+
+File manifests remain the source of immutable content and renamed/moved metadata. New `#TiVaultSync v1` / `.tvsync.json` documents carry authenticated encrypted field events (favorites, tags, trash, permanent-delete tombstones, and folder paths). A durable local outbox retries changes. Telegram message IDs determine per-field ordering; missing messages never imply deletion. Tombstones prevent late manifests and manual recovery from resurrecting permanently deleted file IDs. Permanent deletion first requires a caught-up scan so known shared-copy references are included.
+
+A second device links the original recovery key after verification against remote authenticated metadata. The imported key is itself sealed under that device's master key. Imported file keys are rewrapped for local use; outgoing manifests/events use the linked account key. Neither raw recovery keys nor API credentials are written to Telegram sync messages. The local master key is preserved; old files encrypted independently on different devices may require their original keys and are not automatically migrated.
+
+Sync is eventual, not transactional across computers. Avoid simultaneous permanent deletion and copy/edit operations on different devices. Run the updated app everywhere; older versions do not understand sync events. A live two-device integration test remains required before release.
+
+## Disk budgets
+
+The storage report measures the app data directory without following symlinks, separates preview/profile cache, staging and other temporary files, and queries the filesystem's free/total bytes. Cloud totals are logical catalogue bytes, not a Telegram quota or physical deduplicated usage.
+
+Upload preflight estimates at most four concurrent temporary chunks (the maximum transfer profile), current reservations, encryption frame overhead and a 256 MiB free-space reserve. Each running upload takes an RAII reservation, rechecks source size, and monitors free space during preparation. The existing streaming producer waits for each uploaded chunk to be removed before preparing the next. Reservation and temporary-directory guards release resources on success, error or cancellation. Direct small plaintext uploads need no extra chunk copy. Browser uploads also require a full local staging copy; interrupted staging is cleaned up.
+
+Preview writes also enforce the configured total cache limit alongside the existing per-session LRU budget. Lowering a limit prevents further growth; use Clear cache now to reclaim existing cache immediately. User originals and completed Downloads are never removed by that control.
+
 ## Preview flow
 
 Preview sessions use a random 128-bit capability token and expire after a configurable idle interval. The content endpoint is available only on `127.0.0.1`. Images and small PDFs can be returned as one bounded response; audio, video and large content use byte ranges. Vault thumbnails use the same lazy range-backed preview sessions and release their tokens when scrolled out of view.

@@ -13,6 +13,54 @@ use tauri::State;
 pub struct AppState(pub Arc<Core>);
 
 #[tauri::command]
+pub fn get_storage_report(state: State<'_, AppState>) -> AppResult<crate::storage::StorageReport> {
+    state.0.storage_report()
+}
+
+#[tauri::command]
+pub fn upload_preflight(
+    options: UploadOptions,
+    state: State<'_, AppState>,
+) -> AppResult<crate::storage::UploadPreflight> {
+    state.0.upload_preflight(&options)
+}
+
+#[tauri::command]
+pub fn discard_staged_paths(paths: Vec<String>, state: State<'_, AppState>) -> AppResult<usize> {
+    state.0.discard_staged_paths(&paths)
+}
+
+#[tauri::command]
+pub fn get_sync_status(state: State<'_, AppState>) -> AppResult<Vec<crate::sync::SyncStatus>> {
+    state.0.sync_statuses()
+}
+
+#[tauri::command]
+pub async fn sync_account(
+    account_id: String,
+    state: State<'_, AppState>,
+) -> AppResult<crate::sync::SyncStatus> {
+    state.0.sync_account(&account_id).await
+}
+
+#[tauri::command]
+pub async fn link_sync_key(
+    account_id: String,
+    recovery_key: String,
+    state: State<'_, AppState>,
+) -> AppResult<()> {
+    state.0.link_sync_key(&account_id, recovery_key).await
+}
+
+#[tauri::command]
+pub fn export_account_sync_key(
+    account_id: String,
+    state: State<'_, AppState>,
+) -> AppResult<String> {
+    state.0.export_account_sync_key(&account_id)
+}
+
+#[tauri::command]
 pub fn get_lock_status(state: State<'_, AppState>) -> AppResult<LockStatus> {
     state.0.lock_status()
 }

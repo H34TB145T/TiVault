@@ -45,10 +45,10 @@ const PREVIEW_TEXT_SOURCE_LIMIT: u64 = 64 * 1024 * 1024;
 const PREVIEW_TEXT_OUTPUT_LIMIT: u64 = 4 * 1024 * 1024;
 const FREE_SPACE_RESERVE: u64 = 64 * 1024 * 1024;
 
-struct WorkDirectoryGuard(PathBuf);
+pub(crate) struct WorkDirectoryGuard(PathBuf);
 
 impl WorkDirectoryGuard {
-    fn new(path: PathBuf) -> Self {
+    pub(crate) fn new(path: PathBuf) -> Self {
         Self(path)
     }
 }
@@ -106,11 +106,11 @@ struct ShareTarget {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-struct PrivateManifestMetadata {
-    name: String,
-    folder_path: String,
-    mime_type: String,
-    category: String,
+pub(crate) struct PrivateManifestMetadata {
+    pub(crate) name: String,
+    pub(crate) folder_path: String,
+    pub(crate) mime_type: String,
+    pub(crate) category: String,
 }
 
 impl ProgressMeter {
@@ -142,7 +142,11 @@ pub struct Core {
     pub catalog: Catalog,
     pub master: MasterKeyStore,
     pub telegram: TelegramManager,
-    work_dir: PathBuf,
+    pub(crate) work_dir: PathBuf,
+    pub(crate) sync_gate: AsyncMutex<()>,
+    pub(crate) sync_status: Mutex<HashMap<String, crate::sync::SyncStatus>>,
+    pub(crate) upload_reservations: Mutex<HashMap<String, u64>>,
+    preview_budget: AsyncMutex<()>,
     controls: Mutex<HashMap<String, Arc<AtomicU8>>>,
     transfer_slots: Arc<Semaphore>,
     previews: Mutex<HashMap<String, Arc<PreviewSession>>>,
@@ -166,11 +170,30 @@ impl Core {
         let _ = fs::remove_dir_all(work_dir.join("previews"));
         fs::create_dir_all(&work_dir)?;
         set_private_directory_permissions(&work_dir)?;
+        let staging_dir = work_dir.join("web-staging");
+        if staging_dir.is_dir() {
+            let referenced = catalog
+                .upload_source_paths(None)?
+                .into_iter()
+                .map(PathBuf::from)
+                .collect::<HashSet<_>>();
+            for entry in fs::read_dir(&staging_dir)? {
+                let entry = entry?;
+                let path = entry.path();
+                if entry.file_type()?.is_file() && !referenced.contains(&path) {
+                    let _ = fs::remove_file(path);
+                }
+            }
+        }
         Ok(Arc::new(Self {
             catalog,
             master,
             telegram,
             work_dir,
+            sync_gate: AsyncMutex::new(()),
+            sync_status: Mutex::new(HashMap::new()),
+            upload_reservations: Mutex::new(HashMap::new()),
+            preview_budget: AsyncMutex::new(()),
             controls: Mutex::new(HashMap::new()),
             transfer_slots: Arc::new(Semaphore::new(4)),
             previews: Mutex::new(HashMap::new()),
@@ -182,6 +205,25 @@ impl Core {
 
     pub fn staging_dir(&self) -> PathBuf {
         self.work_dir.join("web-staging")
+    }
+
+    pub fn discard_staged_paths(&self, paths: &[String]) -> AppResult<usize> {
+        let staging = self.staging_dir();
+        let mut removed = 0;
+        for raw in paths {
+            let path = PathBuf::from(raw);
+            if path.parent() == Some(staging.as_path()) && path.is_file() {
+                fs::remove_file(path)?;
+                removed += 1;
+            }
+        }
+        Ok(removed)
+    }
+
+    fn discard_staged_source(&self, file: &FileContext) {
+        if let Some(source) = &file.source_path {
+            let _ = self.discard_staged_paths(std::slice::from_ref(source));
+        }
     }
 
     pub async fn account_avatar(&self, account_id: &str) -> AppResult<Option<String>> {
@@ -349,6 +391,10 @@ impl Core {
         if options.paths.is_empty() {
             return Err(AppError::Message("Choose at least one file".into()));
         }
+        let preflight = self.upload_preflight(&options)?;
+        if !preflight.can_upload {
+            return Err(AppError::Message(format!("Not enough free disk space: approximately {} MiB required, {} MiB available. Free space or select fewer files.", preflight.required_bytes.div_ceil(1024*1024), preflight.available_bytes/(1024*1024))));
+        }
         let paths = collect_upload_files(&options.paths)?;
         let folder_root = options.folder_root.as_deref().map(PathBuf::from);
         let destination_folder =
@@ -421,7 +467,21 @@ impl Core {
 
     pub fn create_folder(&self, parent_path: &str, name: &str) -> AppResult<VaultFolder> {
         let path = new_vault_folder_path(parent_path, name)?;
-        self.catalog.create_vault_folder(&path)
+        let folder = self.catalog.create_vault_folder(&path)?;
+        for account in self
+            .catalog
+            .dashboard(self.master.is_ready(), self.master.keychain_backed())?
+            .accounts
+        {
+            self.catalog.enqueue_sync(
+                &account.id,
+                &crate::sync::SyncEvent::Folder {
+                    path: path.clone(),
+                    deleted: false,
+                },
+            )?;
+        }
+        Ok(folder)
     }
 
     fn build_manifest(
@@ -429,6 +489,7 @@ impl Core {
         file: &FileContext,
         chunks: Vec<ChunkRecord>,
     ) -> AppResult<VaultManifest> {
+        let sync_key = self.sync_key(&file.account_id)?;
         let (name, folder_path, mime_type, category, private_metadata, metadata_nonce) =
             if file.encrypted {
                 let private = PrivateManifestMetadata {
@@ -437,7 +498,7 @@ impl Core {
                     mime_type: file.mime_type.clone(),
                     category: file.category.clone(),
                 };
-                let (sealed, nonce) = self.master.seal_metadata(&serde_json::to_vec(&private)?)?;
+                let (sealed, nonce) = sync_key.seal_metadata(&serde_json::to_vec(&private)?)?;
                 (
                     format!("encrypted-{}", &file.id[..12.min(file.id.len())]),
                     None,
@@ -456,6 +517,22 @@ impl Core {
                     None,
                 )
             };
+        let (wrapped_key, key_nonce) = if file.encrypted {
+            let mut key = self.master.unwrap_file_key(
+                file.wrapped_key
+                    .as_deref()
+                    .ok_or_else(|| AppError::Crypto("Missing file key".into()))?,
+                file.key_nonce
+                    .as_deref()
+                    .ok_or_else(|| AppError::Crypto("Missing key nonce".into()))?,
+            )?;
+            let wrapped = sync_key.wrap_file_key(&key);
+            key.zeroize();
+            let (wrapped, nonce) = wrapped?;
+            (Some(wrapped), Some(nonce))
+        } else {
+            (None, None)
+        };
         Ok(VaultManifest {
             format: "televault-manifest-v2".into(),
             file_id: file.id.clone(),
@@ -469,8 +546,8 @@ impl Core {
                 .original_sha256
                 .clone()
                 .ok_or_else(|| AppError::Message("The file has no verified content hash".into()))?,
-            wrapped_key: file.wrapped_key.clone(),
-            key_nonce: file.key_nonce.clone(),
+            wrapped_key,
+            key_nonce,
             private_metadata,
             metadata_nonce,
             chunks,
@@ -507,6 +584,7 @@ impl Core {
     }
 
     pub async fn rename_file(&self, file_id: &str, new_name: &str) -> AppResult<VaultFile> {
+        let _gate = self.sync_gate.lock().await;
         let name = validate_file_name(new_name)?;
         let mut file = self.catalog.file_context(file_id)?;
         let old_manifest = file.manifest_message_id;
@@ -548,6 +626,7 @@ impl Core {
     }
 
     pub async fn move_file(&self, file_id: &str, folder_path: &str) -> AppResult<VaultFile> {
+        let _gate = self.sync_gate.lock().await;
         let folder_path = normalize_vault_path(folder_path)?;
         let mut file = self.catalog.file_context(file_id)?;
         let old_manifest = file.manifest_message_id;
@@ -590,6 +669,7 @@ impl Core {
         new_name: &str,
         folder_path: &str,
     ) -> AppResult<VaultFile> {
+        let _gate = self.sync_gate.lock().await;
         let source = self.catalog.file_context(file_id)?;
         let name = validate_file_name(new_name)?;
         let folder_path = normalize_vault_path(folder_path)?;
@@ -1349,6 +1429,7 @@ impl Core {
         bytes: &[u8],
     ) -> AppResult<()> {
         let required = bytes.len() as u64;
+        let _budget = self.preview_budget.lock().await;
         let mut evicted = Vec::new();
         {
             let mut cache = session.cache.lock().unwrap();
@@ -1366,6 +1447,15 @@ impl Core {
         }
         for path in evicted {
             let _ = tokio::fs::remove_file(path).await;
+        }
+        let limit = self
+            .catalog
+            .setting("cache_limit")?
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(25 * 1024 * 1024 * 1024);
+        let used = directory_size(&self.work_dir.join("previews"));
+        if used.saturating_add(required) > limit {
+            return Err(AppError::Message("Preview cache limit reached. Close other previews or use Clear cache now in Storage & sync.".into()));
         }
         let available = fs2::available_space(&session.cache_dir)?;
         if available < required.saturating_add(FREE_SPACE_RESERVE) {
@@ -1532,6 +1622,29 @@ impl Core {
         Ok(())
     }
 
+    pub(crate) async fn close_file_previews(&self, file_id: &str) {
+        let tokens = self
+            .previews
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|(token, session)| (session.file.id == file_id).then_some(token.clone()))
+            .collect::<Vec<_>>();
+        for token in tokens {
+            let _ = self.stop_preview(&token).await;
+        }
+    }
+
+    pub(crate) fn cleanup_file_work(&self, file_id: &str, cached_path: Option<String>) {
+        if let Some(path) = cached_path.map(PathBuf::from) {
+            if path.starts_with(&self.work_dir) {
+                let _ = fs::remove_file(path);
+            }
+        }
+        let _ = fs::remove_dir_all(self.work_dir.join("uploads").join(file_id));
+        let _ = fs::remove_dir_all(self.work_dir.join("downloads").join(file_id));
+    }
+
     pub async fn clear_preview_cache(&self) -> AppResult<u64> {
         let preview_root = self.work_dir.join("previews");
         let avatar_root = self.work_dir.join("avatars");
@@ -1546,8 +1659,14 @@ impl Core {
             session.cancelled.store(true, Ordering::SeqCst);
             let _io = session.io.lock().await;
         }
-        let _ = tokio::fs::remove_dir_all(&preview_root).await;
-        let _ = tokio::fs::remove_dir_all(&avatar_root).await;
+        let _budget = self.preview_budget.lock().await;
+        for root in [&preview_root, &avatar_root] {
+            if let Err(error) = tokio::fs::remove_dir_all(root).await {
+                if error.kind() != std::io::ErrorKind::NotFound {
+                    return Err(error.into());
+                }
+            }
+        }
         tokio::fs::create_dir_all(&preview_root).await?;
         Ok(bytes)
     }
@@ -2138,6 +2257,11 @@ impl Core {
             .insert(transfer_id.clone(), Arc::clone(&control));
         let core = Arc::clone(self);
         tauri::async_runtime::spawn(async move {
+            let source_path = core
+                .catalog
+                .file_context(&file_id)
+                .ok()
+                .and_then(|file| file.source_path);
             let permits = core.profile_permits();
             let _slot = match core
                 .transfer_slots
@@ -2150,12 +2274,12 @@ impl Core {
             };
             let retries = core.automatic_retry_count();
             let mut attempt = 0u64;
-            loop {
+            let completed = loop {
                 match core
                     .process_upload(&file_id, &transfer_id, Arc::clone(&control))
                     .await
                 {
-                    Ok(()) => break,
+                    Ok(()) => break true,
                     Err(error)
                         if attempt < retries
                             && is_retryable_transfer_error(&error)
@@ -2171,13 +2295,18 @@ impl Core {
                             let _ = core
                                 .catalog
                                 .fail_transfer(&transfer_id, "Transfer cancelled");
-                            break;
+                            break false;
                         }
                     }
                     Err(error) => {
                         let _ = core.catalog.fail_transfer(&transfer_id, &error.to_string());
-                        break;
+                        break false;
                     }
+                }
+            };
+            if completed {
+                if let Some(source_path) = source_path {
+                    let _ = core.discard_staged_paths(&[source_path]);
                 }
             }
             core.controls.lock().unwrap().remove(&transfer_id);
@@ -2191,11 +2320,15 @@ impl Core {
         control: Arc<AtomicU8>,
     ) -> AppResult<()> {
         let file = self.catalog.file_context(file_id)?;
+        let _reservation = self.reserve_upload(file_id, file.size, file.encrypted)?;
         let source = PathBuf::from(
             file.source_path
                 .as_ref()
                 .ok_or_else(|| AppError::Message("The local source file is unavailable".into()))?,
         );
+        if source.metadata()?.len() != file.size {
+            return Err(AppError::Message("The source file changed size after it was queued. Remove this transfer and add the file again.".into()));
+        }
         self.catalog.update_transfer(
             transfer_id,
             "preparing",
@@ -2262,6 +2395,8 @@ impl Core {
         let prep_abort = Arc::clone(&producer_abort);
         let network_started = Arc::new(AtomicBool::new(false));
         let prep_network_started = Arc::clone(&network_started);
+        let disk_exhausted = Arc::new(AtomicBool::new(false));
+        let prep_disk_exhausted = Arc::clone(&disk_exhausted);
         let upload_bytes = file.size.max(1);
         let mut sent = 0u64;
         let mut chunk_records = Vec::new();
@@ -2292,6 +2427,14 @@ impl Core {
                     if prep_control.load(Ordering::SeqCst) == CANCELLED
                         || prep_abort.load(Ordering::SeqCst)
                     {
+                        return false;
+                    }
+                    if last_report.elapsed() >= Duration::from_millis(250)
+                        && fs2::available_space(&work_clone)
+                            .map(|free| free < crate::storage::UPLOAD_DISK_RESERVE)
+                            .unwrap_or(true)
+                    {
+                        prep_disk_exhausted.store(true, Ordering::SeqCst);
                         return false;
                     }
                     if !prep_network_started.load(Ordering::SeqCst)
@@ -2451,6 +2594,9 @@ impl Core {
         let producer_result = producer
             .await
             .map_err(|e| AppError::Message(format!("Chunk preparation stopped: {e}")))?;
+        if disk_exhausted.load(Ordering::SeqCst) {
+            return Err(AppError::Message("Disk space became too low during chunk preparation. Temporary chunks have been cleaned up; free space and resume the transfer.".into()));
+        }
         if let Some(error) = consumer_error {
             let _ = producer_result;
             return Err(error);
@@ -2814,6 +2960,7 @@ impl Core {
             let Ok(file) = core.catalog.file_context(&file_id) else {
                 return;
             };
+            core.discard_staged_source(&file);
             let ids = core
                 .catalog
                 .message_ids_for_delete(&file_id)
@@ -2939,6 +3086,24 @@ impl Core {
         }
         let file_ids = self.catalog.ready_file_ids_in_folder(&path)?;
         let deleted = self.move_many_to_trash(&file_ids).await?;
+        let d = self
+            .catalog
+            .dashboard(self.master.is_ready(), self.master.keychain_backed())?;
+        for folder in d
+            .folders
+            .iter()
+            .filter(|f| f.path == path || f.path.starts_with(&format!("{path}/")))
+        {
+            for account in &d.accounts {
+                self.catalog.enqueue_sync(
+                    &account.id,
+                    &crate::sync::SyncEvent::Folder {
+                        path: folder.path.clone(),
+                        deleted: true,
+                    },
+                )?;
+            }
+        }
         self.catalog.delete_vault_folder_tree(&path)?;
         Ok(deleted)
     }
@@ -2948,6 +3113,12 @@ impl Core {
     }
 
     pub async fn permanently_delete(&self, file_id: &str) -> AppResult<()> {
+        let file = self.catalog.file_context(file_id)?;
+        let status = self.sync_account(&file.account_id).await?;
+        if !status.initial_scan_complete || status.pending > 0 || status.message != "Up to date" {
+            return Err(AppError::Message("Finish syncing this account before permanent deletion, so copies from other devices can be preserved. Check Storage & sync.".into()));
+        }
+        let _sync = self.sync_gate.lock().await;
         let file = self.catalog.file_context(file_id)?;
         if file.status != "trashed" {
             return Err(AppError::Message(
@@ -2960,6 +3131,12 @@ impl Core {
                 .delete_messages(&file.account_id, &ids)
                 .await?;
         }
+        // Retain the local trash entry if publication fails, so deletion can be
+        // retried. The sync gate prevents the local scanner racing this sequence.
+        let event = crate::sync::SyncEvent::Delete { id: file_id.into() };
+        let revision = self.publish_sync_event(&file.account_id, &event).await?;
+        self.catalog
+            .record_sync_event(&file.account_id, revision, &event)?;
         let _ = fs::remove_dir_all(self.work_dir.join("uploads").join(file_id));
         let _ = fs::remove_dir_all(self.work_dir.join("downloads").join(file_id));
         self.catalog.permanent_delete_local(file_id)
@@ -3006,6 +3183,7 @@ impl Core {
     }
 
     pub async fn remove_account(&self, account_id: &str) -> AppResult<()> {
+        let _gate = self.sync_gate.lock().await;
         if self.catalog.active_transfer_count_for_account(account_id)? > 0 {
             return Err(AppError::Message(
                 "Cancel this account's active transfers before removing it".into(),
@@ -3017,6 +3195,8 @@ impl Core {
         }
         let account_key = hex::encode(sha2::Sha256::digest(account_id.as_bytes()));
         let _ = fs::remove_dir_all(self.work_dir.join("avatars").join(account_key));
+        let staged = self.catalog.upload_source_paths(Some(account_id))?;
+        let _ = self.discard_staged_paths(&staged);
         self.telegram.forget_account_credentials(account_id)?;
         self.catalog.remove_account_local(account_id)
     }
@@ -3323,7 +3503,7 @@ fn human_bytes(bytes: u64) -> String {
     }
 }
 
-fn category_for(name: &str) -> &'static str {
+pub(crate) fn category_for(name: &str) -> &'static str {
     let extension = Path::new(name)
         .extension()
         .and_then(|x| x.to_str())
@@ -3349,7 +3529,7 @@ fn is_known_category(value: &str) -> bool {
     )
 }
 
-fn validate_file_name(value: &str) -> AppResult<String> {
+pub(crate) fn validate_file_name(value: &str) -> AppResult<String> {
     let value = value.trim();
     if value.is_empty()
         || value.chars().count() > 255
@@ -3363,7 +3543,7 @@ fn validate_file_name(value: &str) -> AppResult<String> {
     Ok(value.to_string())
 }
 
-fn validate_recovery_manifest(manifest: &VaultManifest) -> AppResult<()> {
+pub(crate) fn validate_recovery_manifest(manifest: &VaultManifest) -> AppResult<()> {
     if !matches!(
         manifest.format.as_str(),
         "televault-manifest-v1" | "televault-manifest-v2"
@@ -3453,7 +3633,7 @@ fn folder_path_for_upload(file: &Path, root: Option<&Path>) -> String {
     parts.join("/")
 }
 
-fn normalize_vault_path(path: &str) -> AppResult<String> {
+pub(crate) fn normalize_vault_path(path: &str) -> AppResult<String> {
     if path.is_empty() {
         return Ok(String::new());
     }

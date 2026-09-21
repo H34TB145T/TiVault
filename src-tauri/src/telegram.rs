@@ -1371,6 +1371,52 @@ impl TelegramManager {
         read_result
     }
 
+    /// One bounded history page; the caller persists its cursor after applying it.
+    pub async fn sync_history_page(
+        &self,
+        account_id: &str,
+        from: i64,
+    ) -> AppResult<(Vec<i64>, i64, i64, bool, u64)> {
+        let connection = self.client(account_id).await?;
+        let chat_id = Self::saved_messages_chat_id(&connection).await?;
+        let TdMessages::Messages(batch) = timeout(
+            RECOVERY_HISTORY_TIMEOUT,
+            functions::get_chat_history(chat_id, from, 0, 100, false, connection.id),
+        )
+        .await
+        .map_err(|_| {
+            AppError::Telegram(
+                "Sync timed out reading Saved Messages; it will retry automatically".into(),
+            )
+        })?
+        .map_err(Self::td_error)?;
+        let messages = batch
+            .messages
+            .into_iter()
+            .flatten()
+            .filter(|m| from == 0 || m.id < from)
+            .collect::<Vec<_>>();
+        let oldest = messages.iter().map(|m| m.id).min().unwrap_or(from);
+        let newest = messages.iter().map(|m| m.id).max().unwrap_or(0);
+        let scanned = messages.len() as u64;
+        let empty = messages.is_empty();
+        let ids = messages
+            .into_iter()
+            .filter_map(|m| {
+                if let MessageContent::MessageDocument(d) = m.content {
+                    if is_vault_manifest_document(&d.caption.text, &d.document.file_name)
+                        || (d.caption.text.starts_with("#TiVaultSync v1")
+                            && d.document.file_name.ends_with(".tvsync.json"))
+                    {
+                        return Some(m.id);
+                    }
+                }
+                None
+            })
+            .collect();
+        Ok((ids, oldest, newest, empty, scanned))
+    }
+
     pub async fn manifest_message_ids(&self, account_id: &str) -> AppResult<(Vec<i64>, u64)> {
         let connection = self.client(account_id).await?;
         let chat_id = Self::saved_messages_chat_id(&connection).await?;

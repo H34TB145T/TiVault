@@ -45,6 +45,19 @@ flowchart LR
 | Privacy | Optional XChaCha20-Poly1305 encryption, recovery key, OS Keychain storage, app lock, and local-only preview cache. |
 | Recovery | Telegram manifest scan, recovery test wizard, vault health checks, and Recycle Bin. |
 | Sharing | Send a readable file or folder copy to a confirmed Telegram user or chat. |
+| Devices | Automatic incremental catalogue sync, resumable scans, and encrypted recovery-key linking. |
+| Disk space | Storage breakdown, clear-cache control, and upload-space checks before queuing and chunking. |
+
+## Use the same vault on another device
+
+1. Use this version of TiVault on both devices and connect the **same Telegram account**.
+2. Open **Storage & sync**. The first scan runs in batches; later scans fetch new changes while the app is open and unlocked.
+3. For encrypted files and organization changes, choose **Show account sync key** on an already working device, then connect that key on the second device. TiVault verifies it against Telegram metadata before accepting it. Keep it private.
+4. Files appear in the second device's catalogue without downloading their contents. Open or download a file when needed.
+
+Uploads, renames, moves, copies, favorites, tags, folders and Recycle Bin changes can sync. Changes to the same field use the latest Telegram message. This is eventual sync, not a shared-drive lock: wait for both devices to be up to date before conflicting edits or permanent deletion. Existing files encrypted with different device keys are not automatically re-encrypted into one key.
+
+**Storage & sync** separates cloud file size from preview cache, temporary chunks, browser staging, catalogue/session data and free disk space. Clearing cache does not delete originals, completed downloads or Telegram files. Upload checks include concurrent chunk reservations and a 256 MiB safety margin; other applications can still consume disk space during a transfer.
 
 ## Security and recovery
 

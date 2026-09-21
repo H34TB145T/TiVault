@@ -1,4 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
+import { browserUploadRequiredSpace } from "./uploadSpace";
+import type { StorageReport, UploadPreflight, SyncStatus } from "./types";
 import type { Dashboard, HealthReport, LockStatus, LoginRequest, LoginResult, NewWatchFolder, PreviewInfo, PreviewText, RecoveryReport, RecoveryTestReport, ShareRecipient, UploadOptions, VaultFile, VaultFolderRecord, WatchFolder } from "./types";
 
 const isTauri = () => "__TAURI_INTERNALS__" in window;
@@ -63,6 +65,13 @@ async function call<T>(command: string, args?: Record<string, unknown>, fallback
       case "disable_app_lock": return await webFetch<T>("/api/lock/disable", "POST", { password: args?.password });
       case "lock_app": return await webFetch<T>("/api/lock/now", "POST");
       case "get_dashboard": return await webFetch<T>("/api/dashboard");
+      case "get_storage_report": return await webFetch<T>("/api/storage");
+      case "upload_preflight": return await webFetch<T>("/api/uploads/preflight", "POST", args?.options);
+      case "discard_staged_paths": return await webFetch<T>("/api/stage/cleanup", "POST", args?.paths);
+      case "get_sync_status": return await webFetch<T>("/api/sync");
+      case "sync_account": return await webFetch<T>(`/api/sync/${encodeURIComponent(String(args?.accountId))}`, "POST");
+      case "link_sync_key": return await webFetch<T>(`/api/sync/${encodeURIComponent(String(args?.accountId))}/key`, "POST", { recoveryKey: args?.recoveryKey });
+      case "export_account_sync_key": return (await webFetch<{ key: string }>(`/api/sync/${encodeURIComponent(String(args?.accountId))}/key`)).key as T;
       case "get_account_avatar": return await webFetch<T>(`/api/accounts/${encodeURIComponent(String(args?.accountId ?? ""))}/avatar`);
       case "queue_uploads": return await webFetch<T>("/api/uploads", "POST", args?.options);
       case "dismiss_transfer": return await webFetch<T>(`/api/transfers/${args?.id}/dismiss`, "POST");
@@ -126,6 +135,12 @@ function selectAndStageFiles(directory = false): Promise<{ paths: string[]; root
     input.onchange = async () => {
       try {
         const selected = Array.from(input.files ?? []);
+        if (selected.length) {
+          const storage = await call<StorageReport>("get_storage_report");
+          if (storage.diskFreeBytes < browserUploadRequiredSpace(selected.map(file => file.size), storage.reservedUploadBytes)) {
+            throw new Error("Not enough disk space for browser staging and temporary chunks. Free space, or use the desktop file picker to avoid staging a full copy.");
+          }
+        }
         const relative = selected[0]?.webkitRelativePath;
         const root = relative ? relative.split("/")[0] : undefined;
         const form = new FormData();
@@ -142,6 +157,13 @@ function selectAndStageFiles(directory = false): Promise<{ paths: string[]; root
 }
 
 export const api = {
+  storageReport: () => call<StorageReport>("get_storage_report"),
+  uploadPreflight: (options: UploadOptions) => call<UploadPreflight>("upload_preflight", { options }),
+  discardStagedPaths: (paths: string[]) => call<number>("discard_staged_paths", { paths }),
+  syncStatus: () => call<SyncStatus[]>("get_sync_status"),
+  syncAccount: (accountId: string) => call<SyncStatus>("sync_account", { accountId }),
+  linkSyncKey: (accountId: string, recoveryKey: string) => call<void>("link_sync_key", { accountId, recoveryKey }),
+  exportAccountSyncKey: (accountId: string) => call<string>("export_account_sync_key", { accountId }),
   requestNotificationPermission: async (): Promise<boolean> => {
     if (!isTauri()) {
       if (!("Notification" in window)) return false;

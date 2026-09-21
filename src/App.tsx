@@ -7,6 +7,8 @@ import {
   Star, Sun, Tag, Trash2, Upload, UserRound, UserX, Users, Video, Wifi, WifiOff, X, Zap
 } from "lucide-react";
 import { api } from "./lib/api";
+import StorageView from "./StorageView";
+import type { UploadPreflight } from "./lib/types";
 import { formatBytes, formatDate, formatEta } from "./lib/format";
 import type { Account, Category, Dashboard, HealthReport, LockStatus, LoginResult, PreviewInfo, RecoveryReport, RecoveryTestReport, ShareRecipient, Transfer, VaultFile, VaultFolderRecord, WatchFolder } from "./lib/types";
 import QRCode from "qrcode";
@@ -28,7 +30,7 @@ const categories: Array<{ name: Category; icon: typeof File; color: string }> = 
   { name: "Other", icon: File, color: "#8091a7" }
 ];
 
-type View = "vault" | "favorites" | "recent" | "trash" | "transfers" | "watch" | "accounts" | "settings" | "about";
+type View = "vault" | "favorites" | "recent" | "trash" | "transfers" | "watch" | "accounts" | "settings" | "about" | "storage";
 type SortOrder = "newest" | "oldest" | "name" | "largest" | "smallest" | "type";
 type UploadSelection = { paths: string[]; root?: string; destinationFolder?: string };
 type VaultFolder = { path: string; name: string; fileCount: number; size: number; accountName: string; latestCreatedAt: string };
@@ -381,6 +383,19 @@ function UploadModal({ accounts, paths: initialPaths, folderRoot, destinationFol
   const [skipDuplicates, setSkipDuplicates] = useState(true);
   const [accountId, setAccountId] = useState(accounts[0]?.id ?? "");
   const [busy, setBusy] = useState(false);
+  const [preflight, setPreflight] = useState<UploadPreflight | null>(null);
+  const [spaceError, setSpaceError] = useState("");
+  useEffect(() => {
+    let alive = true;
+    setPreflight(null); setSpaceError("");
+    const timer = window.setTimeout(() => {
+      if (!paths.length) return;
+      void api.uploadPreflight({ paths, folderRoot, destinationFolder, encrypt, accountId, duplicatePolicy: skipDuplicates ? "skip" : "keep" })
+        .then(result => { if (alive) setPreflight(result); })
+        .catch(cause => { if (alive) setSpaceError(String(cause)); });
+    }, 200);
+    return () => { alive = false; window.clearTimeout(timer); };
+  }, [paths, encrypt, folderRoot, destinationFolder, accountId, skipDuplicates]);
   const rootPrefix = folderRoot ? `${folderRoot.replace(/[\\/]+$/, "")}/` : "";
   const names = paths.map((path) => rootPrefix && path.startsWith(rootPrefix) ? path.slice(rootPrefix.length) : path.split(/[\\/]/).pop() ?? path);
   const folderName = folderRoot?.split(/[\\/]/).filter(Boolean).pop();
@@ -388,23 +403,32 @@ function UploadModal({ accounts, paths: initialPaths, folderRoot, destinationFol
     const more = await api.chooseFiles();
     setPaths((current) => [...current, ...more]);
   };
+  const closeAndDiscardStaging = () => {
+    if (busy) return;
+    void api.discardStagedPaths(paths).finally(onClose);
+  };
+  const removePath = (index: number) => {
+    if (busy) return;
+    void api.discardStagedPaths([paths[index]]);
+    setPaths(current => current.filter((_, i) => i !== index));
+  };
   const queue = async () => {
-    if (!paths.length || !accountId) return;
+    if (!paths.length || !accountId || !preflight?.canUpload) return;
     setBusy(true);
     try { await api.queueUploads({ paths, folderRoot, destinationFolder, encrypt, accountId, duplicatePolicy: skipDuplicates ? "skip" : "keep" }); onQueued(); onClose(); }
     catch (error) { alert(String(error)); setBusy(false); }
   };
   return (
-    <div className="modal-backdrop" onMouseDown={onClose}>
+    <div className="modal-backdrop" onMouseDown={closeAndDiscardStaging}>
       <div className="modal upload-modal" onMouseDown={(e) => e.stopPropagation()}>
-        <div className="modal-head"><div><span className="eyebrow">NEW TRANSFER</span><h2>Upload to TiVault</h2></div><button className="icon-button" onClick={onClose}><X /></button></div>
+        <div className="modal-head"><div><span className="eyebrow">NEW TRANSFER</span><h2>Upload to TiVault</h2></div><button className="icon-button" disabled={busy} onClick={closeAndDiscardStaging}><X /></button></div>
         {folderName && <div className="notice"><FolderUp size={17} /><span><strong>Folder upload: {folderName}</strong><br />{paths.length} {paths.length === 1 ? "file was" : "files were"} found recursively. Symlinks are skipped for safety.</span></div>}
         {destinationFolder && <div className="notice"><Folder size={17} /><span><strong>Upload destination</strong><br />{destinationFolder}</span></div>}
         <div className="upload-list">
-          {names.length ? names.slice(0, 200).map((name, index) => <div key={`${paths[index]}-${index}`}><span className="small-file-icon"><File size={18} /></span><span><strong>{name}</strong><small>Size is checked before transfer</small></span><button className="icon-button" onClick={() => setPaths(paths.filter((_, i) => i !== index))}><X size={14} /></button></div>) : <button className="drop-mini" onClick={chooseMore}><Upload /><span><strong>Choose files</strong><small>Files of any size are supported</small></span></button>}
+          {names.length ? names.slice(0, 200).map((name, index) => <div key={`${paths[index]}-${index}`}><span className="small-file-icon"><File size={18} /></span><span><strong>{name}</strong><small>Size is checked before transfer</small></span><button className="icon-button" disabled={busy} onClick={() => removePath(index)}><X size={14} /></button></div>) : <button className="drop-mini" disabled={busy} onClick={chooseMore}><Upload /><span><strong>Choose files</strong><small>Files of any size are supported</small></span></button>}
         </div>
         {names.length > 200 && <p className="upload-overflow">Plus {names.length - 200} more files from this folder</p>}
-        {paths.length > 0 && <button className="text-button" onClick={chooseMore}><Plus size={15} /> Add more files</button>}
+        {paths.length > 0 && <button className="text-button" disabled={busy} onClick={chooseMore}><Plus size={15} /> Add more files</button>}
         <div className="option-card">
           <div className="option-icon"><ShieldCheck /></div><div><strong>Client-side encryption</strong><p>Encrypt content before it leaves this device. Filename privacy can be changed in Settings.</p></div>
           <label className="switch"><input type="checkbox" checked={encrypt} onChange={(e) => setEncrypt(e.target.checked)} /><span /></label>
@@ -415,7 +439,10 @@ function UploadModal({ accounts, paths: initialPaths, folderRoot, destinationFol
         </div>
         <label className="field"><span>Telegram account</span><select value={accountId} onChange={(e) => setAccountId(e.target.value)}>{accounts.map((account) => <option value={account.id} key={account.id}>{account.name} · {account.phone}</option>)}</select></label>
         {!accounts.length && <div className="notice warning"><CircleAlert size={17} /> Connect a Telegram account before uploading.</div>}
-        <div className="modal-actions"><button className="button ghost" onClick={onClose}>Cancel</button><button className="button primary" disabled={!paths.length || !accountId || busy} onClick={queue}>{busy ? <RefreshCw className="spin" size={17} /> : <Upload size={17} />} Queue {paths.length || ""} {paths.length === 1 ? "file" : "files"}</button></div>
+        {spaceError && <div className="notice danger" role="alert">{spaceError}</div>}
+        {paths.length > 0 && !preflight && !spaceError && <div className="notice" role="status"><RefreshCw size={16} className="spin" /> Checking available disk space…</div>}
+        {preflight && <div className={`notice ${preflight.canUpload ? "" : "danger"}`} role="status"><HardDrive size={18} /><span><strong>{preflight.canUpload ? "Enough space to upload" : "Free up disk space before uploading"}</strong><br />{formatBytes(preflight.totalBytes)} selected · Up to {formatBytes(preflight.temporaryBytes)} temporary chunks<br />{formatBytes(preflight.availableBytes)} free · {formatBytes(preflight.requiredBytes)} needed including other running uploads and a safety reserve.<br /><small>Large files are prepared one chunk at a time. Space is checked again when each upload starts.</small></span></div>}
+        <div className="modal-actions"><button className="button ghost" disabled={busy} onClick={closeAndDiscardStaging}>Cancel</button><button className="button primary" disabled={!paths.length || !accountId || busy || !preflight?.canUpload} onClick={queue}>{busy ? <RefreshCw className="spin" size={17} /> : <Upload size={17} />} Queue {paths.length || ""} {paths.length === 1 ? "file" : "files"}</button></div>
       </div>
     </div>
   );
@@ -678,7 +705,7 @@ function TagEditorModal({ file, onClose, onSaved }: { file: VaultFile; onClose: 
       onSaved(); onClose();
     } catch (cause) { setError(String(cause)); setBusy(false); }
   };
-  return <div className="modal-backdrop" onMouseDown={(event) => { if (event.target === event.currentTarget && !busy) onClose(); }}><form className="modal tag-modal" onSubmit={save}><div className="modal-head"><div><span className="eyebrow">ORGANIZE</span><h2>Edit tags</h2></div><button type="button" className="icon-button" onClick={onClose}><X /></button></div><p className="modal-copy">Add up to 20 comma-separated tags. Tags are stored only in TiVault's local catalogue.</p><label className="field"><span>Tags for {file.name}</span><input autoFocus value={value} onChange={(event) => setValue(event.target.value)} placeholder="work, receipts, important" /></label>{error && <div className="notice danger"><CircleAlert size={16} /> {error}</div>}<div className="modal-actions"><button type="button" className="button ghost" onClick={onClose}>Cancel</button><button className="button primary" disabled={busy}>{busy ? <RefreshCw className="spin" size={16} /> : <Tag size={16} />} Save tags</button></div></form></div>;
+  return <div className="modal-backdrop" onMouseDown={(event) => { if (event.target === event.currentTarget && !busy) onClose(); }}><form className="modal tag-modal" onSubmit={save}><div className="modal-head"><div><span className="eyebrow">ORGANIZE</span><h2>Edit tags</h2></div><button type="button" className="icon-button" onClick={onClose}><X /></button></div><p className="modal-copy">Add up to 20 comma-separated tags. Tags sync privately through Telegram to devices connected with the same recovery key.</p><label className="field"><span>Tags for {file.name}</span><input autoFocus value={value} onChange={(event) => setValue(event.target.value)} placeholder="work, receipts, important" /></label>{error && <div className="notice danger"><CircleAlert size={16} /> {error}</div>}<div className="modal-actions"><button type="button" className="button ghost" onClick={onClose}>Cancel</button><button className="button primary" disabled={busy}>{busy ? <RefreshCw className="spin" size={16} /> : <Tag size={16} />} Save tags</button></div></form></div>;
 }
 
 function LockScreen({ onUnlock }: { onUnlock: (status: LockStatus) => void }) {
@@ -1071,6 +1098,7 @@ export default function App() {
         <button className={view === "vault" ? "active" : ""} onClick={() => { setCategory("All files"); setCurrentFolder(""); stopFileSelection(); nav("vault"); }}><LayoutDashboard /> Vault</button>
         <button className={view === "transfers" ? "active" : ""} onClick={() => nav("transfers")}><RefreshCw /> Transfers {activeTransfers > 0 && <b>{activeTransfers}</b>}</button>
         <button className={view === "watch" ? "active" : ""} onClick={() => nav("watch")}><FolderSync /> Watch folders</button>
+        <button className={view === "storage" ? "active" : ""} onClick={() => nav("storage")}><HardDrive /> Storage & sync</button>
       </nav>
       <div className="nav-label">SMART VIEWS</div><nav><button className={view === "favorites" ? "active" : ""} onClick={() => { setCurrentFolder(""); nav("favorites"); }}><Star /> Favourites <span>{data.files.filter((file) => file.status === "ready" && file.favorite).length}</span></button><button className={view === "recent" ? "active" : ""} onClick={() => { setCurrentFolder(""); nav("recent"); }}><History /> Recent</button><button className={view === "trash" ? "active" : ""} onClick={() => nav("trash")}><Trash2 /> Recycle Bin <span>{trashedFiles.length}</span></button></nav>
       <div className="nav-label">LIBRARY</div><nav className="category-nav">{categories.slice(1).map((item) => { const Icon = item.icon; const count = data.files.filter((file) => file.category === item.name && file.status === "ready").length; return <button key={item.name} onClick={() => { setCategory(item.name); setCurrentFolder(""); stopFileSelection(); nav("vault"); }} className={view === "vault" && category === item.name ? "active" : ""}><Icon style={{ color: item.color }} /> {item.name}<span>{count}</span></button>; })}</nav>
@@ -1086,6 +1114,7 @@ export default function App() {
       {view === "trash" && <RecycleBinView files={trashedFiles} onRestore={restoreTrashedFile} onDelete={permanentlyDeleteTrashedFile} onEmpty={emptyRecycleBin} />}
       {view === "watch" && <WatchFoldersView data={data} refresh={refresh} confirmAction={confirmAction} />}
       {view === "accounts" && <AccountsView data={data} openAdd={(account) => setAccountModal(account ?? "new")} refresh={refresh} confirmAction={confirmAction} />}
+      {view === "storage" && <StorageView data={data} onRefresh={refresh} onCacheCleared={() => setAvatarUrl(null)} />}
       {view === "settings" && <SettingsView data={data} onRefresh={refresh} onCacheCleared={() => setAvatarUrl(null)} setTheme={setTheme} onLock={(status) => { setLockStatus(status); setData(null); }} confirmAction={confirmAction} />}
       {view === "about" && <AboutView />}
     </main>

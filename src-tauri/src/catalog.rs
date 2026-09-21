@@ -11,6 +11,15 @@ use crate::security::set_private_file_permissions;
 const DEFAULT_CACHE_LIMIT: u64 = 25 * 1024 * 1024 * 1024;
 const DEFAULT_PREVIEW_CACHE_LIMIT: u64 = 512 * 1024 * 1024;
 
+fn enqueue_file_event(
+    tx: &rusqlite::Transaction<'_>,
+    id: &str,
+    event: &crate::sync::SyncEvent,
+) -> AppResult<()> {
+    tx.execute("INSERT INTO sync_outbox(account_id,payload) SELECT account_id,?2 FROM vault_files WHERE id=?1", params![id,serde_json::to_string(event)?])?;
+    Ok(())
+}
+
 #[derive(Clone)]
 pub struct Catalog {
     path: PathBuf,
@@ -44,7 +53,7 @@ impl Catalog {
         Ok(catalog)
     }
 
-    fn connection(&self) -> AppResult<Connection> {
+    pub(crate) fn connection(&self) -> AppResult<Connection> {
         let connection = Connection::open(&self.path)?;
         connection.pragma_update(None, "foreign_keys", "ON")?;
         connection.pragma_update(None, "journal_mode", "WAL")?;
@@ -64,7 +73,11 @@ impl Catalog {
     fn migrate(&self) -> AppResult<()> {
         let connection = self.connection()?;
         connection.execute_batch(
-            "CREATE TABLE IF NOT EXISTS settings (
+            "CREATE TABLE IF NOT EXISTS sync_seen(account_id TEXT NOT NULL, message_id INTEGER NOT NULL, PRIMARY KEY(account_id,message_id));
+            CREATE TABLE IF NOT EXISTS sync_versions(account_id TEXT NOT NULL, entity TEXT NOT NULL, revision INTEGER NOT NULL, PRIMARY KEY(account_id,entity));
+            CREATE TABLE IF NOT EXISTS sync_outbox(id INTEGER PRIMARY KEY AUTOINCREMENT, account_id TEXT NOT NULL, payload TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS sync_pending(account_id TEXT NOT NULL, message_id INTEGER NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(account_id,message_id));
+            CREATE TABLE IF NOT EXISTS settings (
                 key TEXT PRIMARY KEY,
                 value TEXT NOT NULL
             );
@@ -153,6 +166,12 @@ impl Catalog {
         if !column_exists(&connection, "vault_files", "duplicate_policy")? {
             connection.execute(
                 "ALTER TABLE vault_files ADD COLUMN duplicate_policy TEXT NOT NULL DEFAULT 'skip'",
+                [],
+            )?;
+        }
+        if !column_exists(&connection, "sync_pending", "attempts")? {
+            connection.execute(
+                "ALTER TABLE sync_pending ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0",
                 [],
             )?;
         }
@@ -397,18 +416,40 @@ impl Catalog {
     }
 
     pub fn set_favorite(&self, file_id: &str, favorite: bool) -> AppResult<()> {
-        self.connection()?.execute(
+        let connection = self.connection()?;
+        let tx = connection.unchecked_transaction()?;
+        tx.execute(
             "UPDATE vault_files SET favorite=?2 WHERE id=?1 AND status='ready'",
             params![file_id, favorite as i64],
         )?;
+        enqueue_file_event(
+            &tx,
+            file_id,
+            &crate::sync::SyncEvent::Favorite {
+                id: file_id.into(),
+                value: favorite,
+            },
+        )?;
+        tx.commit()?;
         Ok(())
     }
 
     pub fn set_tags(&self, file_id: &str, tags: &[String]) -> AppResult<()> {
-        self.connection()?.execute(
+        let connection = self.connection()?;
+        let tx = connection.unchecked_transaction()?;
+        tx.execute(
             "UPDATE vault_files SET tags_json=?2 WHERE id=?1 AND status='ready'",
             params![file_id, serde_json::to_string(tags)?],
         )?;
+        enqueue_file_event(
+            &tx,
+            file_id,
+            &crate::sync::SyncEvent::Tags {
+                id: file_id.into(),
+                values: tags.to_vec(),
+            },
+        )?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -422,7 +463,8 @@ impl Catalog {
 
     pub fn trash_file(&self, file_id: &str, retention_days: u64) -> AppResult<Option<String>> {
         let connection = self.connection()?;
-        let cached_path = connection
+        let tx = connection.unchecked_transaction()?;
+        let cached_path = tx
             .query_row(
                 "SELECT cache_path FROM vault_files WHERE id=?1 AND status='ready'",
                 [file_id],
@@ -432,7 +474,7 @@ impl Catalog {
             .flatten();
         let deleted_at = chrono::Utc::now();
         let purge_at = deleted_at + chrono::Duration::days(retention_days.clamp(7, 30) as i64);
-        let changed = connection.execute(
+        let changed = tx.execute(
             "UPDATE vault_files SET status='trashed',deleted_at=?2,purge_at=?3,cached=0,cache_path=NULL WHERE id=?1 AND status='ready'",
             params![file_id, deleted_at.to_rfc3339(), purge_at.to_rfc3339()],
         )?;
@@ -441,6 +483,16 @@ impl Catalog {
                 "Only stored files can be moved to the Recycle Bin".into(),
             ));
         }
+        enqueue_file_event(
+            &tx,
+            file_id,
+            &crate::sync::SyncEvent::Trash {
+                id: file_id.into(),
+                deleted_at: Some(deleted_at.to_rfc3339()),
+                purge_at: Some(purge_at.to_rfc3339()),
+            },
+        )?;
+        tx.commit()?;
         Ok(cached_path)
     }
 
@@ -459,6 +511,15 @@ impl Catalog {
         transaction.execute(
             "UPDATE vault_files SET status='ready',deleted_at=NULL,purge_at=NULL WHERE id=?1",
             [file_id],
+        )?;
+        enqueue_file_event(
+            &transaction,
+            file_id,
+            &crate::sync::SyncEvent::Trash {
+                id: file_id.into(),
+                deleted_at: None,
+                purge_at: None,
+            },
         )?;
         transaction.commit()?;
         Ok(())
@@ -655,6 +716,22 @@ impl Catalog {
             [account_id],
         )?;
         transaction.execute("DELETE FROM vault_files WHERE account_id=?1", [account_id])?;
+        for table in ["sync_seen", "sync_versions", "sync_pending", "sync_outbox"] {
+            transaction.execute(
+                &format!("DELETE FROM {table} WHERE account_id=?1"),
+                [account_id],
+            )?;
+        }
+        for prefix in ["sync-key", "sync-status", "sync-cursor", "sync-bootstrap"] {
+            transaction.execute(
+                "DELETE FROM settings WHERE key=?1",
+                [format!("{prefix}:{account_id}")],
+            )?;
+        }
+        transaction.execute(
+            "DELETE FROM settings WHERE substr(key,1,length(?1))=?1",
+            [format!("sync-event:{account_id}:")],
+        )?;
         let changed = transaction.execute("DELETE FROM accounts WHERE id=?1", [account_id])?;
         if changed == 0 {
             return Err(AppError::Message("Telegram account was not found".into()));
@@ -680,6 +757,17 @@ impl Catalog {
                 },
             )
             .map_err(AppError::from)
+    }
+
+    pub fn upload_source_paths(&self, account_id: Option<&str>) -> AppResult<Vec<String>> {
+        let connection = self.connection()?;
+        let mut statement = connection.prepare(
+            "SELECT source_path FROM vault_files WHERE source_path IS NOT NULL AND (?1 IS NULL OR account_id=?1)",
+        )?;
+        let paths = statement
+            .query_map([account_id], |row| row.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(paths)
     }
 
     pub fn insert_queued_file(
@@ -843,6 +931,16 @@ impl Catalog {
     ) -> AppResult<()> {
         let connection = self.connection()?;
         let transaction = connection.unchecked_transaction()?;
+        let deleted: bool = transaction.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sync_versions WHERE account_id=?1 AND entity=?2)",
+            params![account_id, format!("delete:{}", manifest.file_id)],
+            |r| r.get(0),
+        )?;
+        if deleted {
+            return Err(AppError::Message(
+                "This file was permanently deleted by a synced device".into(),
+            ));
+        }
         ensure_vault_folder_path_with(&transaction, folder_path)?;
         transaction.execute(
             "INSERT INTO vault_files(id,name,folder_path,source_path,category,size,mime_type,encrypted,cached,cache_path,chunk_count,account_id,created_at,status,original_sha256,wrapped_key,key_nonce,manifest_message_id)
@@ -1257,6 +1355,18 @@ mod tests {
                 session_path: "/tmp/test-session".into(),
             })
             .unwrap();
+    }
+
+    #[test]
+    fn migration_upgrades_existing_sync_pending_table() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("catalog.sqlite3");
+        rusqlite::Connection::open(&path)
+            .unwrap()
+            .execute_batch("CREATE TABLE sync_pending(account_id TEXT NOT NULL,message_id INTEGER NOT NULL,PRIMARY KEY(account_id,message_id));")
+            .unwrap();
+        let catalog = Catalog::new(&path).unwrap();
+        assert!(column_exists(&catalog.connection().unwrap(), "sync_pending", "attempts").unwrap());
     }
 
     #[test]
