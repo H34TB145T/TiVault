@@ -141,6 +141,7 @@ impl ProgressMeter {
 pub struct Core {
     pub catalog: Catalog,
     pub master: MasterKeyStore,
+    pub(crate) personal_session: Mutex<Option<(String, Instant)>>,
     pub telegram: TelegramManager,
     pub(crate) work_dir: PathBuf,
     pub(crate) sync_gate: AsyncMutex<()>,
@@ -188,6 +189,7 @@ impl Core {
         Ok(Arc::new(Self {
             catalog,
             master,
+            personal_session: Mutex::new(None),
             telegram,
             work_dir,
             sync_gate: AsyncMutex::new(()),
@@ -342,6 +344,7 @@ impl Core {
     }
 
     pub fn lock(&self) -> AppResult<LockStatus> {
+        self.personal_session.lock().unwrap().take();
         if self.catalog.setting("app_lock_hash")?.is_some() {
             self.locked.store(true, Ordering::SeqCst);
         }
@@ -379,6 +382,7 @@ impl Core {
             if self.last_activity.lock().unwrap().elapsed()
                 >= Duration::from_secs(minutes.saturating_mul(60))
             {
+                self.personal_session.lock().unwrap().take();
                 self.locked.store(true, Ordering::SeqCst);
             }
         }

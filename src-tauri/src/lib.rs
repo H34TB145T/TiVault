@@ -4,6 +4,7 @@ mod commands;
 mod core;
 mod error;
 mod models;
+mod personal;
 mod security;
 mod storage;
 mod sync;
@@ -50,6 +51,9 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            personal::personal_auth,
+            personal::personal_files,
+            personal::personal_transfer,
             commands::get_lock_status,
             commands::record_activity,
             commands::unlock_app,
