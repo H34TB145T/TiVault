@@ -33,7 +33,7 @@ jobs:
           - platform: Linux
             os: ubuntu-24.04
           - platform: macOS
-            os: macos-14
+            os: macos-15
           - platform: Windows
             os: windows-2022
     runs-on: ${{ matrix.os }}
