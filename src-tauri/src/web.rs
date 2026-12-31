@@ -758,7 +758,9 @@ async fn permanently_delete_file(
     State(core): State<Arc<Core>>,
     RoutePath(id): RoutePath<String>,
 ) -> WebResult<Value> {
-    core.permanently_delete_explicit(&id).await.map_err(web_error)?;
+    core.permanently_delete_explicit(&id)
+        .await
+        .map_err(web_error)?;
     Ok(Json(json!({"ok":true})))
 }
 
