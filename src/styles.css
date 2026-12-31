@@ -241,3 +241,25 @@ button:focus-visible, input:focus-visible, select:focus-visible, [tabindex]:focu
 .about-github small { margin-bottom: 3px; color: #6683ad; font-size: 8px; letter-spacing: .9px; }
 .about-github strong { font: 700 13px Manrope; }
 .about-github svg:last-child { margin-left: auto; }
+.personal-vault .personal-gate {
+  width: min(100%, 420px);
+  margin: clamp(20px, 6vh, 72px) auto 0;
+  padding: clamp(18px, 4vw, 32px);
+}
+.personal-gate .empty-cloud { margin: 0; }
+.personal-gate h3 { margin: 0 0 8px; }
+.personal-vault .personal-toolbar { flex-wrap: wrap; gap: 12px; min-height: 56px; height: auto; padding-block: 10px; }
+.personal-toolbar small { margin-inline-start: 8px; opacity: .72; }
+.personal-file {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px;
+  padding: 14px 18px;
+  border-top: 1px solid var(--line);
+}
+.personal-file-name { display: grid; gap: 4px; flex: 1 1 180px; min-width: 0; }
+.personal-file-name strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.personal-file-name small { opacity: .72; }
+.personal-progress { display: grid; gap: 8px; padding: 14px 18px; }
+.personal-progress progress { width: 100%; }

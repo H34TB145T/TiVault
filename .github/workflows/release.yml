@@ -71,6 +71,10 @@ jobs:
           tagName: ${{ inputs.tag || github.ref_name }}
           releaseName: TiVault ${{ inputs.tag || github.ref_name }}
           releaseBody: |
+            Personal Vault now supports large uploads with encrypted chunking, multiple file selection, and transfer progress. The PIN screen and private file list have been redesigned.
+
+            Sync now batches catalogue changes to reduce Saved Messages clutter. Update each TiVault device to this release so it can read the new batches. This release also improves queue cancellation and requires current sync before permanent deletion.
+
             TiVault is alpha software. Back up your recovery key and test with non-critical files first.
 
             These builds are not Apple-notarized or commercially code-signed. Follow the unsigned installation instructions in the README and verify the published SHA-256 checksums.

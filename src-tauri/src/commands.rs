@@ -241,6 +241,12 @@ pub fn cancel_transfer(id: String, state: State<'_, AppState>) -> AppResult<()> 
 }
 
 #[tauri::command]
+pub fn cancel_active_transfers(state: State<'_, AppState>) -> AppResult<usize> {
+    state.0.ensure_unlocked()?;
+    state.0.cancel_active_transfers()
+}
+
+#[tauri::command]
 pub fn download_file(id: String, state: State<'_, AppState>) -> AppResult<()> {
     state.0.ensure_unlocked()?;
     state.0.spawn_download(id)
@@ -374,7 +380,7 @@ pub fn restore_file(id: String, state: State<'_, AppState>) -> AppResult<()> {
 #[tauri::command]
 pub async fn permanently_delete_file(id: String, state: State<'_, AppState>) -> AppResult<()> {
     state.0.ensure_unlocked()?;
-    state.0.permanently_delete(&id).await
+    state.0.permanently_delete_explicit(&id).await
 }
 
 #[tauri::command]

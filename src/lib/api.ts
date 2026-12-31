@@ -80,6 +80,7 @@ async function call<T>(command: string, args?: Record<string, unknown>, fallback
       case "pause_transfer": return await webFetch<T>(`/api/transfers/${args?.id}/pause`, "POST");
       case "resume_transfer": return await webFetch<T>(`/api/transfers/${args?.id}/resume`, "POST");
       case "cancel_transfer": return await webFetch<T>(`/api/transfers/${args?.id}/cancel`, "POST");
+      case "cancel_active_transfers": return await webFetch<T>("/api/transfers/cancel-all", "POST");
       case "download_file": return await webFetch<T>(`/api/files/${args?.id}/download`, "POST");
       case "rename_file": return await webFetch<T>(`/api/files/${args?.id}/rename`, "POST", { newName: args?.newName });
       case "move_file": return await webFetch<T>(`/api/files/${args?.id}/move`, "POST", { folderPath: args?.folderPath });
@@ -234,6 +235,7 @@ export const api = {
   pauseTransfer: (id: string) => call<void>("pause_transfer", { id }),
   resumeTransfer: (id: string) => call<void>("resume_transfer", { id }),
   cancelTransfer: (id: string) => call<void>("cancel_transfer", { id }),
+  cancelActiveTransfers: () => call<number>("cancel_active_transfers"),
   downloadFile: (id: string) => call<void>("download_file", { id }),
   renameFile: (id: string, newName: string) => call<VaultFile>("rename_file", { id, newName }),
   moveFile: (id: string, folderPath: string) => call<VaultFile>("move_file", { id, folderPath }),

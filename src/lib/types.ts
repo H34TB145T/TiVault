@@ -32,7 +32,7 @@ export interface VaultFolderRecord {
 
 export interface Transfer {
   id: string;
-  fileId?: string;
+  fileId?: string | null;
   fileName: string;
   direction: "upload" | "download" | "share";
   state: TransferState;

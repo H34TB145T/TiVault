@@ -55,9 +55,9 @@ impl Catalog {
 
     pub(crate) fn connection(&self) -> AppResult<Connection> {
         let connection = Connection::open(&self.path)?;
+        connection.busy_timeout(std::time::Duration::from_secs(30))?;
         connection.pragma_update(None, "foreign_keys", "ON")?;
-        connection.pragma_update(None, "journal_mode", "WAL")?;
-        connection.busy_timeout(std::time::Duration::from_secs(5))?;
+        connection.pragma_update(None, "synchronous", "NORMAL")?;
         for path in [
             self.path.clone(),
             PathBuf::from(format!("{}-wal", self.path.display())),
@@ -71,6 +71,8 @@ impl Catalog {
     }
 
     fn migrate(&self) -> AppResult<()> {
+        self.connection()?
+            .pragma_update(None, "journal_mode", "WAL")?;
         let connection = self.connection()?;
         connection.execute_batch(
             "CREATE TABLE IF NOT EXISTS sync_seen(account_id TEXT NOT NULL, message_id INTEGER NOT NULL, PRIMARY KEY(account_id,message_id));
@@ -494,6 +496,73 @@ impl Catalog {
         )?;
         tx.commit()?;
         Ok(cached_path)
+    }
+
+    pub fn trash_files(
+        &self,
+        file_ids: &[String],
+        retention_days: u64,
+    ) -> AppResult<Vec<Option<String>>> {
+        if file_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let connection = self.connection()?;
+        let tx = connection.unchecked_transaction()?;
+        let deleted_at = chrono::Utc::now();
+        let purge_at = deleted_at + chrono::Duration::days(retention_days.clamp(7, 30) as i64);
+        let deleted_s = deleted_at.to_rfc3339();
+        let purge_s = purge_at.to_rfc3339();
+        let mut cached_paths = Vec::with_capacity(file_ids.len());
+        for file_id in file_ids {
+            let cached_path = tx
+                .query_row(
+                    "SELECT cache_path FROM vault_files WHERE id=?1 AND status='ready'",
+                    [file_id],
+                    |row| row.get::<_, Option<String>>(0),
+                )
+                .optional()?
+                .flatten();
+            let changed = tx.execute(
+                "UPDATE vault_files SET status='trashed',deleted_at=?2,purge_at=?3,cached=0,cache_path=NULL WHERE id=?1 AND status='ready'",
+                params![file_id, deleted_s, purge_s],
+            )?;
+            if changed == 0 {
+                return Err(AppError::Message(
+                    "Only stored files can be moved to the Recycle Bin".into(),
+                ));
+            }
+            enqueue_file_event(
+                &tx,
+                file_id,
+                &crate::sync::SyncEvent::Trash {
+                    id: file_id.clone(),
+                    deleted_at: Some(deleted_s.clone()),
+                    purge_at: Some(purge_s.clone()),
+                },
+            )?;
+            cached_paths.push(cached_path);
+        }
+        tx.commit()?;
+        Ok(cached_paths)
+    }
+
+    pub fn active_transfer_count_for_files(&self, file_ids: &[String]) -> AppResult<u64> {
+        if file_ids.is_empty() {
+            return Ok(0);
+        }
+        let connection = self.connection()?;
+        let mut total = 0u64;
+        for chunk in file_ids.chunks(500) {
+            let placeholders = chunk.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+            total += connection.query_row(
+                &format!(
+                    "SELECT COUNT(*) FROM transfers WHERE file_id IN ({placeholders}) AND state NOT IN ('complete','failed')"
+                ),
+                rusqlite::params_from_iter(chunk.iter()),
+                |row| row.get::<_, i64>(0),
+            )? as u64;
+        }
+        Ok(total)
     }
 
     pub fn restore_file(&self, file_id: &str) -> AppResult<()> {
@@ -1005,11 +1074,13 @@ impl Catalog {
     ) -> AppResult<()> {
         let connection = self.connection()?;
         let transaction = connection.unchecked_transaction()?;
+        let completed = transaction.execute("UPDATE transfers SET state='complete',progress=1,transferred=total,speed=0,eta_seconds=0,message='Integrity verified',updated_at=?2 WHERE id=?1", params![transfer_id,now()])? != 0;
+        // Keep the message ID for cancellation cleanup if the upload was
+        // cancelled while Telegram was accepting the final manifest.
         transaction.execute(
-            "UPDATE vault_files SET status='ready',manifest_message_id=?2 WHERE id=?1",
-            params![file_id, manifest_message_id],
+            "UPDATE vault_files SET status=CASE WHEN ?3 THEN 'ready' ELSE status END,manifest_message_id=?2 WHERE id=?1",
+            params![file_id, manifest_message_id, completed],
         )?;
-        transaction.execute("UPDATE transfers SET state='complete',progress=1,transferred=total,speed=0,eta_seconds=0,message='Integrity verified',updated_at=?2 WHERE id=?1", params![transfer_id,now()])?;
         transaction.commit()?;
         Ok(())
     }
@@ -1032,12 +1103,12 @@ impl Catalog {
         Ok(())
     }
 
-    pub fn transfer_file_id(&self, transfer_id: &str) -> AppResult<String> {
+    pub fn transfer_file_id(&self, transfer_id: &str) -> AppResult<Option<String>> {
         self.connection()?
             .query_row(
                 "SELECT file_id FROM transfers WHERE id=?1",
                 [transfer_id],
-                |row| row.get(0),
+                |row| row.get::<_, Option<String>>(0),
             )
             .map_err(AppError::from)
     }
@@ -1052,20 +1123,65 @@ impl Catalog {
             .map_err(AppError::from)
     }
 
-    pub fn transfer_state(&self, transfer_id: &str) -> AppResult<String> {
-        self.connection()?
-            .query_row(
-                "SELECT state FROM transfers WHERE id=?1",
-                [transfer_id],
-                |row| row.get(0),
-            )
-            .map_err(AppError::from)
+    pub fn take_transfer_for_cancellation(
+        &self,
+        id: &str,
+        history_only: bool,
+    ) -> AppResult<Option<(String, Option<String>)>> {
+        let mut connection = self.connection()?;
+        let tx = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let transfer = tx.query_row(
+            "DELETE FROM transfers WHERE id=?1 AND (NOT ?2 OR state IN ('complete','failed')) RETURNING direction, file_id, state",
+            params![id, history_only],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?, row.get::<_, String>(2)?)),
+        ).optional()?;
+        let cleanup = match transfer {
+            Some((direction, Some(file_id), state))
+                if state != "complete" && direction == "upload" =>
+            {
+                let changed = tx.execute(
+                    "UPDATE vault_files SET status='cancelled' WHERE id=?1 AND status IN ('uploading','missing','cancelled')",
+                    [&file_id],
+                )?;
+                (changed != 0).then_some((direction, Some(file_id)))
+            }
+            Some((direction, file_id, state)) if state != "complete" => Some((direction, file_id)),
+            _ => None,
+        };
+        tx.commit()?;
+        Ok(cleanup)
     }
 
-    pub fn remove_transfer(&self, transfer_id: &str) -> AppResult<()> {
-        self.connection()?
-            .execute("DELETE FROM transfers WHERE id=?1", [transfer_id])?;
+    pub fn remove_transfers(&self, transfer_ids: &[String]) -> AppResult<()> {
+        if transfer_ids.is_empty() {
+            return Ok(());
+        }
+        let connection = self.connection()?;
+        for chunk in transfer_ids.chunks(500) {
+            let placeholders = chunk.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+            connection.execute(
+                &format!("DELETE FROM transfers WHERE id IN ({placeholders}) AND state IN ('complete','failed')"),
+                rusqlite::params_from_iter(chunk.iter()),
+            )?;
+        }
         Ok(())
+    }
+
+    pub fn history_transfers(&self) -> AppResult<Vec<(String, String, Option<String>)>> {
+        let connection = self.connection()?;
+        let mut statement = connection.prepare(
+            "SELECT id,state,file_id FROM transfers WHERE state IN ('complete','failed') ORDER BY updated_at DESC",
+        )?;
+        let rows = statement
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
     }
 
     pub fn history_transfer_ids(&self) -> AppResult<Vec<String>> {
@@ -1079,12 +1195,15 @@ impl Catalog {
         Ok(ids)
     }
 
-    pub fn set_file_status(&self, file_id: &str, status: &str) -> AppResult<()> {
-        self.connection()?.execute(
-            "UPDATE vault_files SET status=?2 WHERE id=?1",
-            params![file_id, status],
+    pub fn active_transfer_ids(&self) -> AppResult<Vec<String>> {
+        let connection = self.connection()?;
+        let mut statement = connection.prepare(
+            "SELECT id FROM transfers WHERE state NOT IN ('complete','failed') ORDER BY updated_at DESC",
         )?;
-        Ok(())
+        let ids = statement
+            .query_map([], |row| row.get(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(ids)
     }
 
     pub fn set_transfer_state(
@@ -1187,6 +1306,118 @@ impl Catalog {
     pub fn permanent_delete_local(&self, file_id: &str) -> AppResult<()> {
         self.connection()?
             .execute("DELETE FROM vault_files WHERE id=?1", [file_id])?;
+        Ok(())
+    }
+
+    pub fn message_ids_for_delete_many(
+        &self,
+        file_ids: &[String],
+    ) -> AppResult<Vec<(String, i64)>> {
+        if file_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let connection = self.connection()?;
+        connection.execute(
+            "CREATE TEMP TABLE batch_delete_ids(id TEXT PRIMARY KEY)",
+            [],
+        )?;
+        let tx = connection.unchecked_transaction()?;
+        for file_id in file_ids {
+            tx.execute(
+                "INSERT OR IGNORE INTO batch_delete_ids(id) VALUES(?1)",
+                [file_id],
+            )?;
+        }
+        let mut pairs: Vec<(String, i64)> = Vec::new();
+        {
+            let mut statement = tx.prepare(
+                "SELECT DISTINCT owner.account_id, c.message_id
+                 FROM chunks c
+                 JOIN vault_files owner ON owner.id=c.file_id
+                 JOIN batch_delete_ids b ON b.id=owner.id
+                 WHERE NOT EXISTS(
+                   SELECT 1 FROM chunks other
+                   JOIN vault_files other_owner ON other_owner.id=other.file_id
+                   WHERE other.message_id=c.message_id
+                     AND other_owner.account_id=owner.account_id
+                     AND NOT EXISTS(SELECT 1 FROM batch_delete_ids WHERE id=other.file_id)
+                 )",
+            )?;
+            let rows = statement
+                .query_map([], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            pairs.extend(rows);
+        }
+        {
+            let mut statement = tx.prepare(
+                "SELECT owner.account_id, owner.manifest_message_id
+                 FROM vault_files owner
+                 JOIN batch_delete_ids b ON b.id=owner.id
+                 WHERE owner.manifest_message_id IS NOT NULL",
+            )?;
+            let rows = statement
+                .query_map([], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            pairs.extend(rows);
+        }
+        drop(tx);
+        let mut seen = std::collections::HashSet::new();
+        pairs.retain(|pair| seen.insert(pair.clone()));
+        Ok(pairs)
+    }
+
+    /// Returns the subset of `file_ids` that still exist but are not in the
+    /// Recycle Bin. Ids that no longer exist are omitted (already deleted).
+    pub fn non_trashed_files(&self, file_ids: &[String]) -> AppResult<Vec<String>> {
+        if file_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let connection = self.connection()?;
+        let mut found = Vec::new();
+        for chunk in file_ids.chunks(500) {
+            let placeholders = chunk.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+            let mut statement = connection.prepare(&format!(
+                "SELECT id FROM vault_files WHERE id IN ({placeholders}) AND status!='trashed'"
+            ))?;
+            let rows = statement
+                .query_map(rusqlite::params_from_iter(chunk.iter()), |row| {
+                    row.get::<_, String>(0)
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            found.extend(rows);
+        }
+        Ok(found)
+    }
+
+    pub fn permanent_delete_locals(&self, file_ids: &[String]) -> AppResult<()> {
+        if file_ids.is_empty() {
+            return Ok(());
+        }
+        let connection = self.connection()?;
+        let tx = connection.unchecked_transaction()?;
+        for file_id in file_ids {
+            let payload = serde_json::to_string(&crate::sync::SyncEvent::Delete {
+                id: file_id.clone(),
+            })?;
+            // Files already gone (e.g. a second Empty Recycle Bin click) are
+            // simply skipped.
+            tx.execute(
+                "INSERT INTO sync_outbox(account_id,payload) SELECT account_id,?2 FROM vault_files WHERE id=?1",
+                params![file_id, payload],
+            )?;
+        }
+        for chunk in file_ids.chunks(500) {
+            let placeholders = chunk.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+            tx.execute(
+                &format!("DELETE FROM vault_files WHERE id IN ({placeholders})"),
+                rusqlite::params_from_iter(chunk.iter()),
+            )?;
+        }
+        tx.commit()?;
         Ok(())
     }
 
@@ -1592,5 +1823,235 @@ mod tests {
         assert_eq!(restored.status, "ready");
         assert!(restored.deleted_at.is_none());
         assert!(restored.purge_at.is_none());
+    }
+
+    #[test]
+    fn orphaned_history_rows_have_no_file_id_and_can_be_bulk_removed() {
+        let temp = tempfile::tempdir().unwrap();
+        let catalog = Catalog::new(temp.path().join("catalog.sqlite3")).unwrap();
+        let ts = now();
+        let connection = catalog.connection().unwrap();
+        for (id, state) in [
+            ("orphan", "failed"),
+            ("done", "complete"),
+            ("queued1", "queued"),
+        ] {
+            connection
+                .execute(
+                    "INSERT INTO transfers(id,file_id,file_name,direction,state,progress,transferred,total,speed,eta_seconds,message,encrypted,created_at,updated_at)
+                     VALUES(?1,NULL,'dup.bin','upload',?2,0,0,10,0,NULL,NULL,0,?3,?3)",
+                    rusqlite::params![id, state, ts],
+                )
+                .unwrap();
+        }
+        drop(connection);
+
+        assert_eq!(catalog.transfer_file_id("orphan").unwrap(), None);
+        let history = catalog.history_transfers().unwrap();
+        assert_eq!(history.len(), 2);
+        assert!(history
+            .iter()
+            .any(|(id, state, file_id)| id == "orphan" && state == "failed" && file_id.is_none()));
+        assert_eq!(
+            catalog.active_transfer_ids().unwrap(),
+            vec!["queued1".to_string()]
+        );
+
+        catalog
+            .remove_transfers(&["orphan".to_string(), "done".to_string()])
+            .unwrap();
+        assert!(catalog.history_transfers().unwrap().is_empty());
+        assert_eq!(
+            catalog.active_transfer_ids().unwrap(),
+            vec!["queued1".to_string()]
+        );
+    }
+
+    #[test]
+    fn trash_files_bulk_moves_all_files_or_none() {
+        let temp = tempfile::tempdir().unwrap();
+        let catalog = Catalog::new(temp.path().join("catalog.sqlite3")).unwrap();
+        test_account(&catalog);
+        for (id, name, transfer) in [
+            ("file-1", "one.bin", "transfer-1"),
+            ("file-2", "two.bin", "transfer-2"),
+            ("file-3", "three.bin", "transfer-3"),
+        ] {
+            let file = VaultFile {
+                id: id.into(),
+                name: name.into(),
+                folder_path: "Folder".into(),
+                category: "Documents".into(),
+                size: 10,
+                mime_type: "application/octet-stream".into(),
+                encrypted: false,
+                cached: false,
+                chunk_count: 0,
+                account_id: "account-1".into(),
+                account_name: "Personal".into(),
+                created_at: now(),
+                status: "ready".into(),
+                thumbnail: None,
+                favorite: false,
+                tags: Vec::new(),
+                last_opened_at: None,
+                deleted_at: None,
+                purge_at: None,
+            };
+            catalog
+                .insert_queued_file(&file, "/tmp/x.bin", transfer, "skip")
+                .unwrap();
+        }
+        catalog
+            .connection()
+            .unwrap()
+            .execute("UPDATE vault_files SET status='ready'", [])
+            .unwrap();
+
+        assert_eq!(
+            catalog
+                .active_transfer_count_for_files(&["file-1".to_string()])
+                .unwrap(),
+            1
+        );
+        let cached = catalog
+            .trash_files(&["file-1".to_string(), "file-2".to_string()], 30)
+            .unwrap();
+        assert_eq!(cached, vec![None, None]);
+        assert_eq!(catalog.file_context("file-1").unwrap().status, "trashed");
+        assert_eq!(catalog.file_context("file-2").unwrap().status, "trashed");
+        assert_eq!(catalog.file_context("file-3").unwrap().status, "ready");
+
+        // A batch containing an already-trashed file rolls back entirely.
+        assert!(catalog
+            .trash_files(&["file-3".to_string(), "file-1".to_string()], 30)
+            .is_err());
+        assert_eq!(catalog.file_context("file-3").unwrap().status, "ready");
+        let outbox_count: i64 = catalog
+            .connection()
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM sync_outbox", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(outbox_count, 2);
+    }
+
+    #[test]
+    fn bulk_permanent_delete_collects_exclusive_messages_and_deletes_locally() {
+        let temp = tempfile::tempdir().unwrap();
+        let catalog = Catalog::new(temp.path().join("catalog.sqlite3")).unwrap();
+        test_account(&catalog);
+        let make_file = |id: &str, transfer: &str, chunk_message: i64, manifest: i64| {
+            let file = VaultFile {
+                id: id.into(),
+                name: format!("{id}.bin"),
+                folder_path: String::new(),
+                category: "Documents".into(),
+                size: 10,
+                mime_type: "application/octet-stream".into(),
+                encrypted: false,
+                cached: false,
+                chunk_count: 1,
+                account_id: "account-1".into(),
+                account_name: "Personal".into(),
+                created_at: now(),
+                status: "uploading".into(),
+                thumbnail: None,
+                favorite: false,
+                tags: Vec::new(),
+                last_opened_at: None,
+                deleted_at: None,
+                purge_at: None,
+            };
+            catalog
+                .insert_queued_file(&file, "/tmp/x.bin", transfer, "skip")
+                .unwrap();
+            catalog
+                .set_prepared(
+                    id,
+                    &"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".repeat(1),
+                    1,
+                    None,
+                    None,
+                )
+                .unwrap();
+            catalog
+                .add_chunk(
+                    id,
+                    &ChunkRecord {
+                        index: 0,
+                        message_id: chunk_message,
+                        size: 10,
+                        sha256: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+                            .into(),
+                    },
+                )
+                .unwrap();
+            catalog
+                .set_manifest_and_complete(id, transfer, manifest)
+                .unwrap();
+        };
+        make_file("file-1", "transfer-1", 10, 11);
+        make_file("file-2", "transfer-2", 10, 21);
+        catalog
+            .trash_files(&["file-1".to_string(), "file-2".to_string()], 30)
+            .unwrap();
+
+        // Shared chunk message is only included when every file owning it is
+        // being deleted in the same batch.
+        let single: std::collections::HashSet<(String, i64)> = catalog
+            .message_ids_for_delete_many(&["file-1".to_string()])
+            .unwrap()
+            .into_iter()
+            .collect();
+        assert_eq!(
+            single,
+            [("account-1".to_string(), 11)].into_iter().collect()
+        );
+        // Calling again on a fresh connection must not hit "table exists".
+        let both: std::collections::HashSet<(String, i64)> = catalog
+            .message_ids_for_delete_many(&["file-1".to_string(), "file-2".to_string()])
+            .unwrap()
+            .into_iter()
+            .collect();
+        assert_eq!(
+            both,
+            [
+                ("account-1".to_string(), 10),
+                ("account-1".to_string(), 11),
+                ("account-1".to_string(), 21),
+            ]
+            .into_iter()
+            .collect()
+        );
+
+        assert_eq!(
+            catalog
+                .non_trashed_files(&["file-1".to_string(), "missing".to_string()])
+                .unwrap()
+                .len(),
+            0
+        );
+        catalog
+            .permanent_delete_locals(&[
+                "file-1".to_string(),
+                "file-2".to_string(),
+                "missing".to_string(),
+            ])
+            .unwrap();
+        let connection = catalog.connection().unwrap();
+        let files: i64 = connection
+            .query_row("SELECT COUNT(*) FROM vault_files", [], |row| row.get(0))
+            .unwrap();
+        let chunks: i64 = connection
+            .query_row("SELECT COUNT(*) FROM chunks", [], |row| row.get(0))
+            .unwrap();
+        let queued: i64 = connection
+            .query_row(
+                "SELECT COUNT(*) FROM sync_outbox WHERE payload LIKE '%\"delete\"%'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!((files, chunks, queued), (0, 0, 2));
     }
 }

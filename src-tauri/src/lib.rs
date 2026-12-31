@@ -14,6 +14,25 @@ mod web;
 use commands::AppState;
 use tauri::Manager;
 
+#[cfg(debug_assertions)]
+pub fn clean_sync_duplicates(data_dir: &std::path::Path) -> error::AppResult<()> {
+    tauri::async_runtime::block_on(sync::clean_sync_duplicates(data_dir))
+}
+
+#[cfg(debug_assertions)]
+pub fn drain_sync(data_dir: &std::path::Path) -> error::AppResult<()> {
+    tauri::async_runtime::block_on(sync::drain_sync(data_dir))
+}
+
+#[cfg(debug_assertions)]
+pub fn empty_recycle_bin(
+    data_dir: &std::path::Path,
+    trash: usize,
+    keep: usize,
+) -> error::AppResult<()> {
+    tauri::async_runtime::block_on(sync::empty_recycle_bin(data_dir, trash, keep))
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let builder = tauri::Builder::default().plugin(tauri_plugin_process::init());
@@ -86,6 +105,7 @@ pub fn run() {
             commands::pause_transfer,
             commands::resume_transfer,
             commands::cancel_transfer,
+            commands::cancel_active_transfers,
             commands::download_file,
             commands::start_preview,
             commands::preview_text,

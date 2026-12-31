@@ -67,6 +67,7 @@ pub async fn serve(core: Arc<Core>, static_root: PathBuf) {
         .route("/api/transfers/{id}/pause", post(pause_transfer))
         .route("/api/transfers/{id}/resume", post(resume_transfer))
         .route("/api/transfers/{id}/cancel", post(cancel_transfer))
+        .route("/api/transfers/cancel-all", post(cancel_active_transfers))
         .route("/api/files/{id}/download", post(download_file))
         .route("/api/files/{id}/rename", post(rename_file))
         .route("/api/files/{id}/move", post(move_file))
@@ -370,6 +371,9 @@ async fn cancel_transfer(
     core.cancel(&id)
         .map(|_| Json(json!({"ok":true})))
         .map_err(web_error)
+}
+async fn cancel_active_transfers(State(core): State<Arc<Core>>) -> WebResult<usize> {
+    core.cancel_active_transfers().map(Json).map_err(web_error)
 }
 async fn download_file(
     State(core): State<Arc<Core>>,
@@ -754,7 +758,7 @@ async fn permanently_delete_file(
     State(core): State<Arc<Core>>,
     RoutePath(id): RoutePath<String>,
 ) -> WebResult<Value> {
-    core.permanently_delete(&id).await.map_err(web_error)?;
+    core.permanently_delete_explicit(&id).await.map_err(web_error)?;
     Ok(Json(json!({"ok":true})))
 }
 

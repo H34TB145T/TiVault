@@ -16,6 +16,183 @@ use std::{fs, sync::Arc};
 use tokio::time::{timeout, Duration};
 use zeroize::Zeroize;
 
+#[cfg(debug_assertions)]
+pub(crate) async fn empty_recycle_bin(
+    data_dir: &std::path::Path,
+    expected_trash: usize,
+    expected_keep: usize,
+) -> AppResult<()> {
+    let core = Core::new(data_dir)?;
+    let result = async {
+        core.ensure_unlocked()?;
+        let snapshot = || -> AppResult<(Vec<String>, Vec<String>)> {
+            let dashboard = core.catalog.dashboard(false, false)?;
+            let (mut trash, mut keep) = (Vec::new(), Vec::new());
+            for file in dashboard.files {
+                if file.status == "trashed" { trash.push(file.id); } else { keep.push(file.id); }
+            }
+            trash.sort_unstable();
+            keep.sort_unstable();
+            Ok((trash, keep))
+        };
+        let (trash, keep) = snapshot()?;
+        if trash.len() != expected_trash || keep.len() != expected_keep {
+            return Err(AppError::Message("Vault contents changed. Confirm the new counts before deleting.".into()));
+        }
+        for account in core.catalog.dashboard(false, false)?.accounts {
+            core.sync_account(&account.id).await?;
+            core.require_current_sync_for_deletion(&account.id)?;
+        }
+        if snapshot()? != (trash.clone(), keep.clone()) {
+            return Err(AppError::Message("Sync changed the vault contents. Review the Recycle Bin before deleting.".into()));
+        }
+        println!("Verified {} Recycle Bin items and {} retained files. Deleting from Telegram.", trash.len(), keep.len());
+        let deleted = core.permanently_delete_many(&trash).await?;
+        if snapshot()? != (Vec::new(), keep) {
+            return Err(AppError::Message("The final catalogue did not match the expected result.".into()));
+        }
+        println!("Telegram deletion confirmed for {deleted} Recycle Bin items. {expected_keep} files retained.");
+        Ok(())
+    }.await;
+    core.shutdown();
+    result
+}
+
+#[cfg(debug_assertions)]
+pub(crate) async fn drain_sync(data_dir: &std::path::Path) -> AppResult<()> {
+    let core = Core::new(data_dir)?;
+    let result = async {
+        core.ensure_unlocked()?;
+        let accounts = core.catalog.dashboard(false, false)?.accounts;
+        if accounts.is_empty() || accounts.iter().any(|account| !account.connected) {
+            return Err(AppError::Message(
+                "Connect the Telegram account before draining sync".into(),
+            ));
+        }
+        for account in accounts {
+            let mut unchanged = 0;
+            let mut previous = None;
+            loop {
+                let status = core.sync_account(&account.id).await?;
+                println!(
+                    "{} · {} queued · {} messages scanned",
+                    status.message, status.pending, status.scanned_messages
+                );
+                if status.message == "Up to date"
+                    && status.pending == 0
+                    && status.initial_scan_complete
+                {
+                    break;
+                }
+                if previous == Some(status.pending) {
+                    unchanged += 1;
+                } else {
+                    unchanged = 0;
+                    previous = Some(status.pending);
+                }
+                if unchanged >= 4 || status.message.to_ascii_lowercase().contains("flood") {
+                    return Err(AppError::Message(format!(
+                        "Sync paused with {} queued: {}",
+                        status.pending, status.message
+                    )));
+                }
+                tokio::time::sleep(Duration::from_secs(3)).await;
+            }
+        }
+        Ok(())
+    }
+    .await;
+    core.shutdown();
+    result
+}
+
+/// Maintenance entry point. Run with every other local TiVault instance closed.
+#[cfg(debug_assertions)]
+pub(crate) async fn clean_sync_duplicates(data_dir: &std::path::Path) -> AppResult<()> {
+    let core = Core::new(data_dir)?;
+    let result = async {
+        core.ensure_unlocked()?;
+        let accounts = core.catalog.dashboard(false, false)?.accounts;
+        for account in accounts.into_iter().filter(|a| a.connected) {
+            let key = core.sync_key(&account.id)?;
+            let mut from = 0;
+            let mut retained = std::collections::HashSet::new();
+            let mut deletion_count = 0;
+            let mut checked = 0;
+            let mut remove = Vec::new();
+            loop {
+                let (mut ids, oldest, _, empty, _) =
+                    core.telegram.sync_history_page(&account.id, from).await?;
+                if empty || (from != 0 && oldest >= from) {
+                    break;
+                }
+                ids.sort_unstable_by(|a, b| b.cmp(a));
+                for id in ids {
+                    let read = timeout(
+                        Duration::from_secs(10),
+                        core.read_sync_document(&account.id, id),
+                    )
+                    .await;
+                    let Ok(Ok(bytes)) = read else {
+                        continue;
+                    };
+                    let Ok(doc) = serde_json::from_slice::<Envelope>(&bytes) else {
+                        continue;
+                    };
+                    if doc.format != "tivault-sync-v1" {
+                        continue;
+                    }
+                    let (key_scope, mut plain) = if let Ok(plain) =
+                        key.open_metadata(&doc.sealed, &doc.nonce)
+                    {
+                        (true, plain)
+                    } else if let Ok(plain) = core.master.open_metadata(&doc.sealed, &doc.nonce) {
+                        (false, plain)
+                    } else {
+                        continue;
+                    };
+                    let event = serde_json::from_slice::<SyncEvent>(&plain);
+                    plain.zeroize();
+                    let Ok(event) = event else {
+                        continue;
+                    };
+                    // A separate copy of a key check may use a different
+                    // encryption key and be needed for linking devices.
+                    if matches!(event, SyncEvent::KeyCheck { .. }) {
+                        continue;
+                    }
+                    use sha2::{Digest, Sha256};
+                    let digest = Sha256::digest(serde_json::to_vec(&event)?);
+                    checked += 1;
+                    if !retained.insert((key_scope, digest)) {
+                        remove.push(id);
+                    }
+                }
+                eprintln!(
+                    "Checked {checked} sync records, found {} duplicates",
+                    remove.len()
+                );
+                from = oldest;
+            }
+            for batch in remove.chunks(100) {
+                core.telegram.delete_messages(&account.id, batch).await?;
+                deletion_count += batch.len();
+                eprintln!(
+                    "Deleted {deletion_count} of {} confirmed duplicates",
+                    remove.len()
+                );
+            }
+            println!(
+                "Finished. Checked {checked} sync records and deleted {deletion_count} duplicates."
+            );
+        }
+        Ok(())
+    }
+    .await;
+    core.shutdown();
+    result
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SyncStatus {
@@ -339,6 +516,15 @@ struct Envelope {
     nonce: String,
 }
 
+// Old documents contain a single event. Keep reading those so existing
+// catalogues and deletion history remain recoverable.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum EventDocument {
+    Single(SyncEvent),
+    Batch(Vec<SyncEvent>),
+}
+
 impl Catalog {
     fn bootstrap_sync(&self, account: &str) -> AppResult<()> {
         let marker = format!("sync-bootstrap:{account}");
@@ -426,8 +612,8 @@ impl Catalog {
     }
 
     fn apply_sync_event(&self, account: &str, revision: i64, event: &SyncEvent) -> AppResult<()> {
-        let c = self.connection()?;
-        let tx = c.unchecked_transaction()?;
+        let mut c = self.connection()?;
+        let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let entity = event.entity();
         let current: i64 = tx
             .query_row(
@@ -532,8 +718,8 @@ impl Catalog {
         let mime = private
             .map(|p| p.mime_type.as_str())
             .unwrap_or(&m.mime_type);
-        let c = self.connection()?;
-        let tx = c.unchecked_transaction()?;
+        let mut c = self.connection()?;
+        let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let deleted: bool = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM sync_versions WHERE account_id=?1 AND entity=?2)",
             params![account, format!("delete:{}", m.file_id)],
@@ -552,9 +738,9 @@ impl Catalog {
             if old >= revision {
                 return Ok(());
             }
-            if state == "uploading" {
+            if matches!(state.as_str(), "uploading" | "cancelled") {
                 return Err(AppError::Message(
-                    "Sync is waiting for a local upload".into(),
+                    "Sync is waiting for a local upload or cancellation to finish".into(),
                 ));
             }
             if hash.as_deref() != Some(m.original_sha256.as_str()) {
@@ -568,7 +754,7 @@ impl Catalog {
                     "Conflicting chunk map; sync did not overwrite it".into(),
                 ));
             }
-            tx.execute("UPDATE vault_files SET name=?2,folder_path=?3,mime_type=?4,category=?5,manifest_message_id=?6,wrapped_key=?7,key_nonce=?8 WHERE id=?1", params![m.file_id,name,folder,mime,category_for(&name),revision,m.wrapped_key,m.key_nonce])?;
+            tx.execute("UPDATE vault_files SET name=?2,folder_path=?3,mime_type=?4,category=?5,manifest_message_id=?6,wrapped_key=?7,key_nonce=?8,status=CASE WHEN status='missing' THEN 'ready' ELSE status END WHERE id=?1", params![m.file_id,name,folder,mime,category_for(&name),revision,m.wrapped_key,m.key_nonce])?;
         } else {
             tx.execute("INSERT INTO vault_files(id,name,folder_path,category,size,mime_type,encrypted,cached,chunk_count,account_id,created_at,status,original_sha256,wrapped_key,key_nonce,manifest_message_id) VALUES(?1,?2,?3,?4,?5,?6,?7,0,?8,?9,?10,'ready',?11,?12,?13,?14)", params![m.file_id,name,folder,category_for(&name),m.original_size as i64,mime,m.encrypted as i64,m.chunks.len() as i64,account,m.created_at,m.original_sha256,m.wrapped_key,m.key_nonce,revision])?;
             for chunk in &m.chunks {
@@ -599,6 +785,22 @@ impl Catalog {
 }
 
 impl Core {
+    pub(crate) fn require_current_sync_for_deletion(&self, account: &str) -> AppResult<()> {
+        let status = self
+            .catalog
+            .setting(&format!("sync-status:{account}"))?
+            .and_then(|raw| serde_json::from_str::<SyncStatus>(&raw).ok());
+        if status.is_some_and(|s| s.initial_scan_complete && s.message == "Up to date")
+            && self.sync_pending_count(account)? == 0
+        {
+            return Ok(());
+        }
+        Err(AppError::Message(
+            "Finish syncing this account in Storage & sync before permanently deleting files."
+                .into(),
+        ))
+    }
+
     pub(crate) fn sync_key(&self, account: &str) -> AppResult<MasterKeyStore> {
         if let Some(raw) = self.catalog.setting(&format!("sync-key:{account}"))? {
             let (sealed, nonce): (String, String) = serde_json::from_str(&raw)?;
@@ -721,23 +923,16 @@ impl Core {
             .lock()
             .unwrap()
             .insert(account.into(), status.clone());
-        let result = timeout(
-            Duration::from_secs(90),
-            self.sync_pass(account, &mut status),
-        )
-        .await;
+        let result = self.sync_pass(account, &mut status).await;
         status.running = false;
         match result {
-            Ok(Ok(())) => {
+            Ok(()) => {
                 if status.message == "Up to date" {
                     status.last_synced_at = Some(chrono::Utc::now().to_rfc3339());
                     status.message = "Up to date".into();
                 }
             }
-            Ok(Err(e)) => status.message = e.to_string(),
-            Err(_) => {
-                status.message = "Sync timed out; saved progress will resume automatically".into()
-            }
+            Err(e) => status.message = e.to_string(),
         }
         self.catalog.set_setting(
             &format!("sync-status:{account}"),
@@ -752,24 +947,92 @@ impl Core {
 
     async fn sync_pass(&self, account: &str, status: &mut SyncStatus) -> AppResult<()> {
         self.catalog.bootstrap_sync(account)?;
+        // Receive first. Never drop an in-flight send just to meet the
+        // scan deadline, since Telegram may still deliver the document.
+        let received = self.scan_sync_history(account, status, None).await;
+        let outgoing = self.flush_sync_outbox(account).await;
+        status.pending = self.sync_pending_count(account)?;
+        received?;
+        outgoing?;
+        if status.pending != 0 && status.message == "Up to date" {
+            status.message = format!("{} changes waiting to sync", status.pending);
+        }
+        Ok(())
+    }
+
+    fn sync_pending_count(&self, account: &str) -> AppResult<u64> {
+        Ok(self.catalog.connection()?.query_row(
+            "SELECT (SELECT COUNT(*) FROM sync_pending WHERE account_id=?1)+(SELECT COUNT(*) FROM sync_outbox WHERE account_id=?1)",
+            [account], |row| row.get::<_, u64>(0),
+        )?)
+    }
+
+    async fn flush_sync_outbox(&self, account: &str) -> AppResult<()> {
         let c = self.catalog.connection()?;
         let outgoing = c
-            .prepare("SELECT id,payload FROM sync_outbox WHERE account_id=?1 ORDER BY id LIMIT 20")?
+            .prepare("SELECT id,payload FROM sync_outbox WHERE account_id=?1 ORDER BY id")?
             .query_map([account], |r| {
                 Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
             })?
             .collect::<Result<Vec<_>, _>>()?;
-        drop(c);
-        for (id, payload) in outgoing {
-            self.ensure_unlocked()?;
-            let event: SyncEvent = serde_json::from_str(&payload)?;
-            let revision = self.publish_sync_event(account, &event).await?;
-            self.catalog.apply_sync_event(account, revision, &event)?;
-            self.catalog.record_sync_event(account, revision, &event)?;
-            self.catalog
-                .connection()?
-                .execute("DELETE FROM sync_outbox WHERE id=?1", [id])?;
+        if outgoing.is_empty() {
+            return Ok(());
         }
+        self.ensure_unlocked()?;
+        let mut latest = std::collections::HashMap::new();
+        for (id, payload) in &outgoing {
+            let event: SyncEvent = serde_json::from_str(payload)?;
+            latest.insert(event.entity(), (*id, event));
+        }
+        let mut latest: Vec<_> = latest.into_values().collect();
+        latest.sort_unstable_by_key(|(id, _)| *id);
+        let mut entities = std::collections::HashSet::new();
+        let mut events = Vec::new();
+        let mut payload_bytes = 0;
+        for (_, event) in latest.into_iter().take(500) {
+            payload_bytes += serde_json::to_vec(&event)?.len() + 1;
+            if payload_bytes > 1024 * 1024 {
+                break;
+            }
+            entities.insert(event.entity());
+            events.push(event);
+        }
+        if events.is_empty() {
+            return Err(AppError::Message(
+                "An outgoing sync change exceeds the document size limit".into(),
+            ));
+        }
+        let bytes = if let [event] = events.as_slice() {
+            serde_json::to_vec(event)?
+        } else {
+            serde_json::to_vec(&events)?
+        };
+        let revision = self.publish_sync_payload(account, &bytes).await?;
+        // Save the received message and acknowledge the outbox together.
+        // Local changes are already applied. Import the document through
+        // the usual pending queue if any of its events need reconciliation.
+        let tx = c.unchecked_transaction()?;
+        tx.execute(
+            "INSERT OR IGNORE INTO sync_pending(account_id,message_id) VALUES(?1,?2)",
+            params![account, revision],
+        )?;
+        for (id, payload) in outgoing {
+            let event: SyncEvent = serde_json::from_str(&payload)?;
+            if entities.contains(&event.entity()) {
+                tx.execute("DELETE FROM sync_outbox WHERE id=?1", [id])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    async fn scan_sync_history(
+        &self,
+        account: &str,
+        status: &mut SyncStatus,
+        mut warning: Option<String>,
+    ) -> AppResult<()> {
+        let scan_deadline = tokio::time::Instant::now() + Duration::from_secs(25);
         let key = format!("sync-cursor:{account}");
         let mut cursor: Cursor = self
             .catalog
@@ -779,10 +1042,23 @@ impl Core {
             .unwrap_or_default();
         for _ in 0..10 {
             self.ensure_unlocked()?;
-            let (ids, oldest, newest, empty, count) = self
-                .telegram
-                .sync_history_page(account, cursor.from)
-                .await?;
+            let (ids, oldest, newest, empty, count) = match tokio::time::timeout_at(
+                scan_deadline,
+                self.telegram.sync_history_page(account, cursor.from),
+            )
+            .await
+            {
+                Ok(Ok(page)) => page,
+                Ok(Err(error)) => {
+                    warning = Some(error.to_string());
+                    break;
+                }
+                Err(_) => {
+                    warning =
+                        Some("Reading Saved Messages timed out; saved progress will resume".into());
+                    break;
+                }
+            };
             cursor.next_head = cursor.next_head.max(newest);
             cursor.scanned += count;
             let c = self.catalog.connection()?;
@@ -807,20 +1083,35 @@ impl Core {
         }
         status.scanned_messages = cursor.scanned;
         status.initial_scan_complete = cursor.initialized || cursor.head > 0;
+        {
+            let c = self.catalog.connection()?;
+            let tx = c.unchecked_transaction()?;
+            tx.execute("INSERT OR IGNORE INTO sync_seen(account_id,message_id)
+                    SELECT p.account_id,p.message_id FROM sync_pending p
+                    JOIN vault_files f ON f.account_id=p.account_id AND f.manifest_message_id=p.message_id
+                    WHERE p.account_id=?1 AND f.status IN ('ready','trashed')", [account])?;
+            tx.execute("DELETE FROM sync_pending AS p WHERE account_id=?1 AND EXISTS
+                    (SELECT 1 FROM sync_seen s WHERE s.account_id=p.account_id AND s.message_id=p.message_id)", [account])?;
+            tx.commit()?;
+        }
         self.sync_status
             .lock()
             .unwrap()
             .insert(account.into(), status.clone());
         let ids=self.catalog.connection()?.prepare("SELECT message_id FROM sync_pending WHERE account_id=?1 ORDER BY attempts, message_id DESC LIMIT 30")?.query_map([account],|r|r.get::<_,i64>(0))?.collect::<Result<Vec<_>,_>>()?;
-        let mut warning = None;
+        let import_deadline = tokio::time::Instant::now() + Duration::from_secs(35);
         for id in ids {
             self.ensure_unlocked()?;
+            let remaining = import_deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining < Duration::from_secs(2) {
+                break;
+            }
             self.catalog.connection()?.execute(
                 "UPDATE sync_pending SET attempts=attempts+1 WHERE account_id=?1 AND message_id=?2",
                 params![account, id],
             )?;
             match timeout(
-                Duration::from_secs(20),
+                remaining.min(Duration::from_secs(20)),
                 self.apply_sync_document(account, id),
             )
             .await
@@ -841,12 +1132,19 @@ impl Core {
                 Ok(Err(e)) => {
                     // Old manifests can be removed by rename/move. Missing
                     // metadata is skipped, never interpreted as file deletion.
-                    if matches!(&e, AppError::Telegram(message) if message.contains("Message not found") || message.contains("MESSAGE_NOT_FOUND"))
+                    if matches!(&e, AppError::Telegram(message) if message.contains("Message not found") || message.contains("MESSAGE_NOT_FOUND") || message == "The Telegram message is not a document")
                     {
-                        self.catalog.connection()?.execute(
+                        let c = self.catalog.connection()?;
+                        let tx = c.unchecked_transaction()?;
+                        tx.execute(
+                            "INSERT OR IGNORE INTO sync_seen VALUES(?1,?2)",
+                            params![account, id],
+                        )?;
+                        tx.execute(
                             "DELETE FROM sync_pending WHERE account_id=?1 AND message_id=?2",
                             params![account, id],
                         )?;
+                        tx.commit()?;
                         continue;
                     }
                     warning = Some(e.to_string());
@@ -857,7 +1155,7 @@ impl Core {
                 }
             }
         }
-        status.pending=self.catalog.connection()?.query_row("SELECT (SELECT COUNT(*) FROM sync_pending WHERE account_id=?1)+(SELECT COUNT(*) FROM sync_outbox WHERE account_id=?1)",[account],|r|r.get::<_,i64>(0))? as u64;
+        status.pending = self.sync_pending_count(account)?;
         status.message = warning.unwrap_or_else(|| {
             if cursor.from != 0 {
                 "Scanning older Saved Messages; progress is saved".into()
@@ -875,9 +1173,12 @@ impl Core {
         account: &str,
         event: &SyncEvent,
     ) -> AppResult<i64> {
-        let (sealed, nonce) = self
-            .sync_key(account)?
-            .seal_metadata(&serde_json::to_vec(event)?)?;
+        self.publish_sync_payload(account, &serde_json::to_vec(event)?)
+            .await
+    }
+
+    async fn publish_sync_payload(&self, account: &str, payload: &[u8]) -> AppResult<i64> {
+        let (sealed, nonce) = self.sync_key(account)?.seal_metadata(payload)?;
         let envelope = Envelope {
             format: "tivault-sync-v1".into(),
             sealed,
@@ -892,8 +1193,11 @@ impl Core {
         crate::security::set_private_directory_permissions(&work)?;
         let path = work.join("change.tvsync.json");
         fs::write(&path, serde_json::to_vec(&envelope)?)?;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
         self.telegram
-            .upload_document(account, &path, "#TiVaultSync v1", |_, _| true)
+            .upload_document(account, &path, "#TiVaultSync v1", |_, _| {
+                tokio::time::Instant::now() < deadline
+            })
             .await
     }
 
@@ -937,29 +1241,34 @@ impl Core {
                         "Connect the recovery key from your other device in Storage & sync".into(),
                     )
                 })?;
-            let parsed = serde_json::from_slice::<SyncEvent>(&decoded);
+            let parsed = serde_json::from_slice::<EventDocument>(&decoded);
             decoded.zeroize();
-            let event = parsed?;
-            let removed_local_data = match &event {
-                SyncEvent::Delete { id }
-                | SyncEvent::Trash {
-                    id,
-                    deleted_at: Some(_),
-                    ..
-                } => self
-                    .catalog
-                    .file_context(id)
-                    .ok()
-                    .filter(|file| file.account_id == account)
-                    .map(|_| (id.clone(), self.catalog.cached_path(id).ok().flatten())),
-                _ => None,
+            let events = match parsed? {
+                EventDocument::Single(event) => vec![event],
+                EventDocument::Batch(events) => events,
             };
-            if let Some((file_id, _)) = &removed_local_data {
-                self.close_file_previews(file_id).await;
-            }
-            self.catalog.apply_sync_event(account, id, &event)?;
-            if let Some((file_id, cached_path)) = removed_local_data {
-                self.cleanup_file_work(&file_id, cached_path);
+            for event in events {
+                let removed_local_data = match &event {
+                    SyncEvent::Delete { id }
+                    | SyncEvent::Trash {
+                        id,
+                        deleted_at: Some(_),
+                        ..
+                    } => self
+                        .catalog
+                        .file_context(id)
+                        .ok()
+                        .filter(|file| file.account_id == account)
+                        .map(|_| (id.clone(), self.catalog.cached_path(id).ok().flatten())),
+                    _ => None,
+                };
+                if let Some((file_id, _)) = &removed_local_data {
+                    self.close_file_previews(file_id).await;
+                }
+                self.catalog.apply_sync_event(account, id, &event)?;
+                if let Some((file_id, cached_path)) = removed_local_data {
+                    self.cleanup_file_work(&file_id, cached_path);
+                }
             }
             return Ok(());
         }

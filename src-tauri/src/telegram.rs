@@ -1082,16 +1082,16 @@ impl TelegramManager {
             )
             .max(1) as u64;
         let mut uploaded = upload_file.remote.uploaded_size.max(0) as u64;
-        if !on_progress(uploaded.min(total), total) {
-            if message.sending_state.is_some() {
-                let _ = functions::delete_messages(chat_id, vec![message.id], true, connection.id)
-                    .await;
-            }
-            return Err(AppError::Message("Transfer cancelled".into()));
-        }
+        // Telegram can confirm a small document in the initial response.
+        // Record that success even if the caller's deadline just expired.
         if message.sending_state.is_none() {
             on_progress(total, total);
             return Ok(message.id);
+        }
+        if !on_progress(uploaded.min(total), total) {
+            let _ =
+                functions::delete_messages(chat_id, vec![message.id], true, connection.id).await;
+            return Err(AppError::Message("Transfer cancelled".into()));
         }
 
         let temporary_id = message.id;

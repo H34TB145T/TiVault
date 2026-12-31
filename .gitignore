@@ -19,3 +19,7 @@ target/
 *.sqlite3
 vault.key
 src-tauri/tauri.updater.conf.json
+src-tauri/tauri.local.conf.json
+*.p12
+*.key
+*.pass

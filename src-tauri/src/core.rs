@@ -169,6 +169,7 @@ impl Core {
         let _ = fs::remove_dir_all(work_dir.join("downloads"));
         let _ = fs::remove_dir_all(work_dir.join("shares"));
         let _ = fs::remove_dir_all(work_dir.join("previews"));
+        let _ = fs::remove_dir_all(work_dir.join("personal-transfers"));
         fs::create_dir_all(&work_dir)?;
         set_private_directory_permissions(&work_dir)?;
         let staging_dir = work_dir.join("web-staging");
@@ -2929,19 +2930,26 @@ impl Core {
             .set_transfer_state(transfer_id, "paused", Some("Paused by you"))
     }
     pub fn cancel(self: &Arc<Self>, transfer_id: &str) -> AppResult<()> {
-        let file_id = self.catalog.transfer_file_id(transfer_id)?;
-        let direction = self.catalog.transfer_direction(transfer_id)?;
-        let state = self.catalog.transfer_state(transfer_id)?;
-        if state == "complete" {
-            return self.catalog.remove_transfer(transfer_id);
-        }
+        self.cancel_transfer(transfer_id, false)
+    }
 
+    fn cancel_transfer(self: &Arc<Self>, transfer_id: &str, history_only: bool) -> AppResult<()> {
+        let cleanup = self
+            .catalog
+            .take_transfer_for_cancellation(transfer_id, history_only)?;
+        let Some((direction, file_id)) = cleanup else {
+            return Ok(());
+        };
         self.set_control(transfer_id, CANCELLED);
-        self.catalog.remove_transfer(transfer_id)?;
-        if direction == "upload" {
-            self.catalog.set_file_status(&file_id, "cancelled")?;
-        }
-
+        let Some(file_id) = file_id else {
+            // Orphaned history row (e.g. a duplicate-skipped upload whose
+            // vault file was already deleted): no file or Telegram parts
+            // belong to it, so removing the row above is the whole cleanup.
+            if direction == "share" {
+                let _ = fs::remove_dir_all(self.work_dir.join("shares").join(transfer_id));
+            }
+            return Ok(());
+        };
         let core = Arc::clone(self);
         let transfer_id = transfer_id.to_string();
         tauri::async_runtime::spawn(async move {
@@ -2965,10 +2973,9 @@ impl Core {
                 return;
             };
             core.discard_staged_source(&file);
-            let ids = core
-                .catalog
-                .message_ids_for_delete(&file_id)
-                .unwrap_or_default();
+            let Ok(ids) = core.catalog.message_ids_for_delete(&file_id) else {
+                return;
+            };
             if ids.is_empty()
                 || core
                     .telegram
@@ -2983,21 +2990,30 @@ impl Core {
     }
 
     pub fn dismiss_transfer_history(self: &Arc<Self>, transfer_ids: &[String]) -> AppResult<usize> {
-        let mut removed = 0;
-        let mut seen = HashSet::new();
-        for transfer_id in transfer_ids {
-            if !seen.insert(transfer_id.as_str()) {
+        let requested: HashSet<&str> = transfer_ids.iter().map(|id| id.as_str()).collect();
+        if requested.is_empty() {
+            return Ok(0);
+        }
+        // Classify in one pass. Completed rows and orphaned failed rows
+        // (file_id IS NULL, e.g. duplicate-skipped uploads whose vault file
+        // was deleted) only need their history row removed; failed rows
+        // still attached to a file go through cancel() for part cleanup.
+        let mut removable: Vec<String> = Vec::new();
+        let mut cancellable: Vec<String> = Vec::new();
+        for (id, state, file_id) in self.catalog.history_transfers()? {
+            if !requested.contains(id.as_str()) {
                 continue;
             }
-            match self.catalog.transfer_state(transfer_id)?.as_str() {
-                "complete" => self.catalog.remove_transfer(transfer_id)?,
-                "failed" => self.cancel(transfer_id)?,
-                _ => {
-                    return Err(AppError::Message(
-                        "Only completed or failed transfers can be removed from history".into(),
-                    ))
-                }
+            match state.as_str() {
+                "complete" => removable.push(id),
+                "failed" if file_id.is_none() => removable.push(id),
+                _ => cancellable.push(id),
             }
+        }
+        self.catalog.remove_transfers(&removable)?;
+        let mut removed = removable.len();
+        for transfer_id in &cancellable {
+            self.cancel_transfer(transfer_id, true)?;
             removed += 1;
         }
         Ok(removed)
@@ -3008,13 +3024,41 @@ impl Core {
         self.dismiss_transfer_history(&ids)
     }
 
+    pub fn cancel_active_transfers(self: &Arc<Self>) -> AppResult<usize> {
+        let ids = self.catalog.active_transfer_ids()?;
+        let mut cancelled = 0;
+        let mut first_error: Option<AppError> = None;
+        for transfer_id in &ids {
+            match self.cancel(transfer_id) {
+                Ok(()) => cancelled += 1,
+                Err(error) => {
+                    if first_error.is_none() {
+                        first_error = Some(error);
+                    }
+                }
+            }
+        }
+        match first_error {
+            Some(error) if cancelled == 0 => Err(error),
+            Some(error) => Err(AppError::Message(format!(
+                "Cancelled {cancelled} transfer(s), but some transfers could not be cancelled: {error}"
+            ))),
+            None => Ok(cancelled),
+        }
+    }
+
     pub fn resume(self: &Arc<Self>, transfer_id: &str) -> AppResult<()> {
         if self.set_control(transfer_id, RUNNING) {
             self.catalog
                 .set_transfer_state(transfer_id, "queued", Some("Resuming"))?;
             return Ok(());
         }
-        let file_id = self.catalog.transfer_file_id(transfer_id)?;
+        let file_id = self.catalog.transfer_file_id(transfer_id)?.ok_or_else(|| {
+            AppError::Message(
+                "This transfer's file no longer exists, so it cannot be resumed. Remove it from history and queue the file again."
+                    .into(),
+            )
+        })?;
         let direction = self.catalog.transfer_direction(transfer_id)?;
         if direction == "share" {
             return Err(AppError::Message(
@@ -3067,15 +3111,58 @@ impl Core {
     }
 
     pub async fn move_many_to_trash(&self, file_ids: &[String]) -> AppResult<usize> {
-        let mut deleted = 0;
         let mut seen = HashSet::new();
-        for file_id in file_ids {
-            if seen.insert(file_id.as_str()) {
-                self.move_to_trash(file_id).await?;
-                deleted += 1;
-            }
+        let ids: Vec<String> = file_ids
+            .iter()
+            .filter(|id| seen.insert(id.as_str()))
+            .cloned()
+            .collect();
+        if ids.is_empty() {
+            return Ok(0);
         }
-        Ok(deleted)
+        if self.catalog.active_transfer_count_for_files(&ids)? > 0 {
+            return Err(AppError::Message(
+                "Cancel these files' active transfers before deleting them".into(),
+            ));
+        }
+        // Stop previews for files in this batch (one pass over open previews,
+        // done before the bulk transaction so no preview worker races it).
+        let id_set: HashSet<&str> = ids.iter().map(|id| id.as_str()).collect();
+        let preview_tokens = {
+            let previews = self.previews.lock().unwrap();
+            previews
+                .iter()
+                .filter_map(|(token, session)| {
+                    id_set
+                        .contains(session.file.id.as_str())
+                        .then_some(token.clone())
+                })
+                .collect::<Vec<_>>()
+        };
+        for token in preview_tokens {
+            let _ = self.stop_preview(&token).await;
+        }
+        let retention_days = self
+            .catalog
+            .setting("recycle_retention_days")?
+            .and_then(|value| value.parse::<u64>().ok())
+            .unwrap_or(30)
+            .clamp(7, 30);
+        // One transaction for the whole batch: trashing a large folder no
+        // longer takes thousands of short-lived writer locks that can race
+        // the sync loop / dashboard refresh and fail with "database is locked".
+        let cached_paths = self.catalog.trash_files(&ids, retention_days)?;
+        for (file_id, cached_path) in ids.iter().zip(cached_paths) {
+            if let Some(cached) = cached_path {
+                let path = PathBuf::from(cached);
+                if path.starts_with(&self.work_dir) {
+                    let _ = fs::remove_file(path);
+                }
+            }
+            let _ = fs::remove_dir_all(self.work_dir.join("uploads").join(file_id));
+            let _ = fs::remove_dir_all(self.work_dir.join("downloads").join(file_id));
+        }
+        Ok(ids.len())
     }
 
     pub async fn move_folder_to_trash(&self, path: &str) -> AppResult<usize> {
@@ -3117,13 +3204,30 @@ impl Core {
     }
 
     pub async fn permanently_delete(&self, file_id: &str) -> AppResult<()> {
+        self.permanently_delete_inner(file_id, false).await
+    }
+
+    /// Explicit user-confirmed permanent deletion ("Delete permanently" /
+    /// "Empty Recycle Bin" already warn that Telegram copies will be
+    /// destroyed). The sync-completion guard in permanently_delete_inner is
+    /// retained for automatic retention cleanup, where no fresh confirmation
+    /// exists and an unrelated sync backlog must not be steamrollered.
+    pub async fn permanently_delete_explicit(&self, file_id: &str) -> AppResult<()> {
+        self.permanently_delete_inner(file_id, true).await
+    }
+
+    async fn permanently_delete_inner(&self, file_id: &str, explicit: bool) -> AppResult<()> {
         let file = self.catalog.file_context(file_id)?;
-        let status = self.sync_account(&file.account_id).await?;
-        if !status.initial_scan_complete || status.pending > 0 || status.message != "Up to date" {
-            return Err(AppError::Message("Finish syncing this account before permanent deletion, so copies from other devices can be preserved. Check Storage & sync.".into()));
+        if !explicit {
+            let status = self.sync_account(&file.account_id).await?;
+            if !status.initial_scan_complete || status.pending > 0 || status.message != "Up to date"
+            {
+                return Err(AppError::Message("Finish syncing this account before permanent deletion, so copies from other devices can be preserved. Check Storage & sync.".into()));
+            }
         }
         let _sync = self.sync_gate.lock().await;
         let file = self.catalog.file_context(file_id)?;
+        self.require_current_sync_for_deletion(&file.account_id)?;
         if file.status != "trashed" {
             return Err(AppError::Message(
                 "Move the file to the Recycle Bin before deleting it permanently".into(),
@@ -3146,14 +3250,57 @@ impl Core {
         self.catalog.permanent_delete_local(file_id)
     }
 
+    /// Explicit user-confirmed bulk permanent deletion (multi-select and
+    /// Empty Recycle Bin). Deletes Telegram messages in batches of 100
+    /// (inside telegram.delete_messages), then removes local rows atomically
+    /// and queues Delete sync events for the background sync loop.
     pub async fn permanently_delete_many(&self, file_ids: &[String]) -> AppResult<usize> {
-        let mut deleted = 0;
         let mut seen = HashSet::new();
-        for file_id in file_ids {
-            if seen.insert(file_id.as_str()) {
-                self.permanently_delete(file_id).await?;
-                deleted += 1;
+        let ids: Vec<String> = file_ids
+            .iter()
+            .filter(|id| seen.insert(id.as_str()))
+            .cloned()
+            .collect();
+        if ids.is_empty() {
+            return Ok(0);
+        }
+        let _sync = self.sync_gate.lock().await;
+        let not_trashed = self.catalog.non_trashed_files(&ids)?;
+        if !not_trashed.is_empty() {
+            return Err(AppError::Message(
+                "Move the file to the Recycle Bin before deleting it permanently".into(),
+            ));
+        }
+        let accounts = self
+            .catalog
+            .dashboard(self.master.is_ready(), self.master.keychain_backed())?
+            .accounts;
+        for account in accounts {
+            self.require_current_sync_for_deletion(&account.id)?;
+        }
+        let mut deleted = 0usize;
+        for batch in ids.chunks(200) {
+            let pairs = self.catalog.message_ids_for_delete_many(batch)?;
+            let mut by_account: HashMap<String, Vec<i64>> = HashMap::new();
+            for (account, message_id) in pairs {
+                by_account.entry(account).or_default().push(message_id);
             }
+            for (account, message_ids) in &by_account {
+                if let Err(error) = self.telegram.delete_messages(account, message_ids).await {
+                    if deleted == 0 {
+                        return Err(error);
+                    }
+                    return Err(AppError::Message(format!(
+                        "Permanently deleted {deleted} files, then Telegram deletion failed: {error}. Retry Empty Recycle Bin to finish the rest."
+                    )));
+                }
+            }
+            self.catalog.permanent_delete_locals(batch)?;
+            for file_id in batch {
+                let _ = fs::remove_dir_all(self.work_dir.join("uploads").join(file_id));
+                let _ = fs::remove_dir_all(self.work_dir.join("downloads").join(file_id));
+            }
+            deleted += batch.len();
         }
         Ok(deleted)
     }

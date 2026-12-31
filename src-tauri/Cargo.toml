@@ -1,6 +1,6 @@
 [package]
 name = "tivault"
-version = "0.1.3-alpha"
+version = "0.1.4-alpha"
 description = "Unlimited-size personal file vault backed by Telegram Saved Messages"
 authors = ["H34TB145T"]
 edition = "2021"
